@@ -18,6 +18,7 @@ from configManager import loadConfig, saveConfig
 from media import (choose_session, windows_cover, media_kind, render_media,
                         encode_rgb565)
 from serial_link import SerialLink, LinkLost
+from pot_filter import PotFilter
 from paths import BASE, DATA
 from version import VERSION
 import cloud_update
@@ -241,6 +242,7 @@ class MixerApp(ctk.CTk):
         # The serial reader never waits on Windows audio APIs or artwork.
         latest_pots = queue.Queue(maxsize=1)
         finished = threading.Event()
+        pot_filter = PotFilter()  # independent per connection; never filters buttons or cover data
 
         def on_line(line):
             if line.startswith('POT,'):
@@ -250,6 +252,7 @@ class MixerApp(ctk.CTk):
                         return
                 except ValueError:
                     return
+                values = pot_filter.update(values)
                 self.events.put(('pots', values))
                 try:
                     latest_pots.get_nowait()
