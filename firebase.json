@@ -1,0 +1,12 @@
+{
+  "hosting": {
+    "public": "hosting",
+    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+    "headers": [
+      {"source": "/manifest.json", "headers": [
+        {"key": "Cache-Control", "value": "no-store, max-age=0"},
+        {"key": "Content-Type", "value": "application/json; charset=utf-8"}
+      ]}
+    ]
+  }
+}

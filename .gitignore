@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.log
+*.pem
+*.pfx
+*.key
+.env*
+dist/
+build/
+bootstrap/bin/
+bootstrap/obj/
+hosting/manifest.json
+.firebase/
+app/config.json

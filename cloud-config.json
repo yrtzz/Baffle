@@ -1,0 +1,5 @@
+{
+  "manifest_url": "https://baffle-waffle.web.app/manifest.json",
+  "release_repository": "yrtzz/Baffle",
+  "rsa_public_key_xml": "<RSAKeyValue><Modulus>yK/O/emmQWDRb/tR0do0Ei9U7JFANQhqhtxDKqWLBoHu5bP9itECOXUyep4d10ZVgt67bAiVLrNECu++29xP/BZNglEc88+m87kkV8dwAOGqZgPjbSWyJP1xdlaOM+4702M2yY87QjN54ZmaYVpVUHxny03OTzibECg2cmLvRRTnrGCVLEIWg7k7g/ZAJUNMpP283HApZBEPX9b4icobiwNv0Zz667WohBW5F+lZ9INkukSmAT+2c1enKoTOlKvYZfVMzEiKbdRM7uStHeLMWT1QT6ypmo6nmwkxmJGdGAvddZrX5sqtW9o3JpCf40suT6J/7bH4vnIh1N0c/vhsaJkUTj8LhXkZSIemIa4neGUOdTVY1lOQJXGpy0VyVgKyfuKSueKGWmEXMrt6AnFs25Oc1LfCgJ3ZCa2Pl4s07RQpmpEXBdyprzfTHpb+l0eFefdDi92qlmp4/pIgJuaFclgS00021Qdu/+fJnqLZvDWHFE5Ucvgmkvvquwpas4IZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>"
+}
