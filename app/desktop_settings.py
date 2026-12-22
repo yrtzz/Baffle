@@ -16,18 +16,25 @@ def remember_device(port):
     tmp.write_text(json.dumps(obj), encoding="utf-8")
     tmp.replace(DEVICE)
 
-def preferred_port(ports):
+def remembered_port(ports):
+    """Return a unique hardware match. A COM number alone is a hint only."""
     try:
         old = json.loads(DEVICE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         old = {}
-    if old.get("vid") is not None and old.get("pid") is not None:
+    if isinstance(old, dict) and old.get("vid") is not None and old.get("pid") is not None:
         matches = [p for p in ports if p.vid == old["vid"] and p.pid == old["pid"] and
                    ((old.get("serial") and p.serial_number == old["serial"]) or
                     (not old.get("serial") and old.get("location") and p.location == old["location"]))]
         if len(matches) == 1:
             return matches[0].device
-    # Suggest a unique known USB-UART adapter, never open a port automatically.
+    return None
+
+def preferred_port(ports):
+    remembered = remembered_port(ports)
+    if remembered:
+        return remembered
+    # The remaining matches are suggestions for manual connection only.
     usb_uart = [p for p in ports if (p.vid, p.pid) in {
         (0x10C4, 0xEA60), (0x1A86, 0x7523), (0x1A86, 0x55D4), (0x0403, 0x6001)}]
     if len(usb_uart) == 1:

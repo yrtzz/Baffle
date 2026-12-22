@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 import logging
+import sys
 from pathlib import Path
 
 import customtkinter as ctk
@@ -54,6 +55,10 @@ class MixerApp(ctk.CTk):
         self.volume_overlay = VolumeOverlay(self)
         self.stop_event = threading.Event()
         self.worker = None
+        self.connection_port = None
+        self.auto_connect = True
+        self.tray = None
+        self.tray_thread = None
         self.last_values = {}
         self.settings_epoch = 0
         self.last_volume_apply = 0.0
@@ -64,7 +69,9 @@ class MixerApp(ctk.CTk):
         self.refresh_ports()
         self.refresh_apps()
         self.after(30, self.process_events)
-        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.start_tray()
+        self.protocol('WM_DELETE_WINDOW', self.hide_to_tray)
+        self.after(500, self.reconnect)
         if cloud_update.available():
             self.after(1200, self.check_updates)
 
@@ -188,8 +195,9 @@ class MixerApp(ctk.CTk):
                 self.events.put(('update_check', ('error', str(exc)[:160])))
         threading.Thread(target=worker, daemon=True).start()
 
-    def refresh_ports(self):
-        devices = list(list_ports.comports())
+    def refresh_ports(self, devices=None):
+        if devices is None:
+            devices = list(list_ports.comports())
         ports = [p.device for p in devices]
         self.port_menu.configure(values=ports or ['No ports'])
         current = self.port_menu.get()
@@ -229,13 +237,40 @@ class MixerApp(ctk.CTk):
 
     def toggle_connection(self):
         if self.worker and self.worker.is_alive():
+            self.auto_connect = False
             self.stop_event.set()
             self.volume_overlay.hide()
             self.connect_btn.configure(state='disabled', text='Closing...')
             return
         port=self.port_menu.get()
         if not port or port not in [p.device for p in list_ports.comports()]: return self.status('Select a COM port')
+        self.auto_connect = True
+        self.connect(port)
+
+    def reconnect(self):
+        if self.auto_connect:
+            try:
+                devices = list(list_ports.comports())
+                if self.worker and self.worker.is_alive():
+                    if self.connection_port not in {device.device for device in devices}:
+                        self.stop_event.set()
+                        self.volume_overlay.hide()
+                        self.set_tray_status('Disconnected')
+                        self.status('Controller disconnected. Waiting to reconnect...')
+                else:
+                    port = desktop_settings.remembered_port(devices)
+                    if port:
+                        self.refresh_ports(devices)
+                        self.port_menu.set(port)
+                        self.connect(port)
+            except OSError:
+                logging.exception('Could not find the remembered controller')
+        self.after(2500, self.reconnect)
+
+    def connect(self, port):
+        self.connection_port = port
         self.stop_event.clear()
+        self.set_tray_status('Connecting')
         self.worker=threading.Thread(target=self.serial_worker, args=(port,), daemon=True)
         self.worker.start()
         self.connect_btn.configure(text='Disconnect')
@@ -247,6 +282,7 @@ class MixerApp(ctk.CTk):
         # The serial reader never waits on Windows audio APIs or artwork.
         latest_pots = queue.Queue(maxsize=1)
         finished = threading.Event()
+        received_pots = threading.Event()
         pot_filter = PotFilter()  # independent per connection; never filters buttons or cover data
 
         def on_line(line):
@@ -258,6 +294,7 @@ class MixerApp(ctk.CTk):
                 except ValueError:
                     return
                 values = pot_filter.update(values)
+                received_pots.set()
                 self.events.put(('pots', values))
                 try:
                     latest_pots.get_nowait()
@@ -347,11 +384,14 @@ class MixerApp(ctk.CTk):
                         await asyncio.sleep(2)
                         link.check()
                         self.events.put(('status', (f'Connected to {port} · cover streaming', True)))
+                        self.events.put(('tray_status', 'Connected'))
                         logging.info('Serial open: %s at %s', port, BAUD)
+                        device = None
                         try:
                             device = next((p for p in list_ports.comports() if p.device == port), None)
-                            if device is not None:
+                            if device is not None and received_pots.is_set():
                                 desktop_settings.remember_device(device)
+                                device = None
                         except Exception:
                             logging.exception('Could not save selected device')
                         from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager
@@ -360,6 +400,12 @@ class MixerApp(ctk.CTk):
                         next_refresh = 0
                         while not self.stop_event.is_set():
                             link.check()
+                            if device is not None and received_pots.is_set():
+                                try:
+                                    desktop_settings.remember_device(device)
+                                except OSError:
+                                    logging.exception('Could not save selected device')
+                                device = None
                             await asyncio.sleep(.12)
                             try:
                                 session = choose_session(mgr)
@@ -415,6 +461,15 @@ class MixerApp(ctk.CTk):
             try: typ,data=self.events.get_nowait()
             except queue.Empty: break
             if typ=='status': self.status(*data)
+            elif typ=='tray_status':
+                if not self.stop_event.is_set():
+                    self.set_tray_status(data)
+            elif typ=='tray_open':
+                self.deiconify()
+                self.lift()
+            elif typ=='tray_exit':
+                self.close()
+                return
             elif typ=='media':
                 title,artist,kind,image=data
                 self.song_label.configure(text=title[:70]); self.artist_label.configure(text=artist[:65] or 'Unknown artist')
@@ -465,13 +520,45 @@ class MixerApp(ctk.CTk):
                 overlay_channels = None
                 self.volume_overlay.hide()
                 self.connect_btn.configure(state='normal',text='Connect')
+                self.set_tray_status('Disconnected')
         if overlay_channels is not None and self.faders_enabled and not self.stop_event.is_set():
             self.volume_overlay.show(overlay_channels)
         self.after(100,self.process_events)
 
+    def start_tray(self):
+        if sys.platform != 'win32':
+            return
+        try:
+            import pystray
+            from volume_overlay import ICON_DIR
+
+            with Image.open(ICON_DIR / 'volume-2.png') as picture:
+                icon = picture.convert('RGBA')
+            self.tray = pystray.Icon('AudioMeter', icon, 'AudioMeter · Disconnected', menu=pystray.Menu(
+                pystray.MenuItem('Open settings', lambda *_: self.events.put(('tray_open', None)), default=True),
+                pystray.MenuItem('Exit', lambda *_: self.events.put(('tray_exit', None))),
+            ))
+            self.tray_thread = threading.Thread(target=self.tray.run, name='system-tray', daemon=True)
+            self.tray_thread.start()
+        except Exception:
+            logging.exception('Could not start the system tray icon')
+            self.tray = None
+
+    def set_tray_status(self, status):
+        if self.tray is not None:
+            self.tray.title = f'AudioMeter · {status}'
+
+    def hide_to_tray(self):
+        if self.tray is not None and self.tray_thread.is_alive() and self.tray.visible:
+            self.withdraw()
+        else:
+            self.close()
+
     def close(self):
         self.stop_event.set()
         self.volume_overlay.close()
+        if self.tray is not None:
+            self.tray.stop()
         self.destroy()
 
 if __name__=='__main__':

@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory(prefix="audiometer-build-") as tmp:
            "--hidden-import", "winrt.windows.foundation",
            "--hidden-import", "winrt.windows.foundation.collections",
            "--collect-submodules", "pycaw",
+           "--hidden-import", "pystray._win32",
            "--add-data", str(app/"crop_template.json")+";.",
            "--add-data", str(app/"overlay_icons")+";overlay_icons", str(app/"gui.py")]
     subprocess.run(cmd, cwd=app, check=True)
