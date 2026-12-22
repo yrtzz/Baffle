@@ -6,12 +6,15 @@ from functools import lru_cache
 import logging
 import os
 from pathlib import Path
+import time
 
 from PIL import Image, ImageDraw
 import psutil
 
 
-VISIBLE_MS = 1600
+HOLD_MS = 1350
+FADE_MS = 250
+FADE_FRAME_MS = 16
 DIAMETER = 40
 GAP = 6
 FACE = '#161a22'
@@ -67,7 +70,7 @@ def render_indicators(channels, scale, app_icon):
     ring_width = max(1, round(2 * scale * oversample))
     icon_size = max(1, round(18 * scale))
 
-    for index, (mapping, value, pid) in enumerate(channels):
+    for index, (_, value, _) in enumerate(channels):
         top = index * step * oversample
 
         ring = (inset, top + inset, circle - inset - 1, top + circle - inset - 1)
@@ -131,6 +134,7 @@ class _LayeredWindow:
                                   0, 0, 0, 0, None, None, None, None)
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
+        self.frame = None
 
     @contextmanager
     def _bitmap(self, image):
@@ -188,15 +192,20 @@ class _LayeredWindow:
         scale = (self.get_dpi(self.hwnd) or 96) / 96
         margin = round(14 * scale)
         position = w.POINT(area.left + margin, area.top + margin)
-        origin = w.POINT()
-        blend = BlendFunction(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
         image = render_indicators(channels, scale, self.app_icon)
+        self.frame = (position, image)
+        self.set_opacity(255)
+        self.show(self.hwnd, SW_SHOWNOACTIVATE)
+
+    def set_opacity(self, opacity):
+        position, image = self.frame
+        origin = w.POINT()
+        blend = BlendFunction(0, 0, opacity, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
         size = w.SIZE(*image.size)
         with self._bitmap(image) as (dc, _):
             if not self.update(self.hwnd, None, ctypes.byref(position), ctypes.byref(size),
                                dc, ctypes.byref(origin), 0, ctypes.byref(blend), ULW_ALPHA):
                 raise ctypes.WinError(ctypes.get_last_error())
-        self.show(self.hwnd, SW_SHOWNOACTIVATE)
 
     def close(self):
         self.app_icon.cache_clear()
@@ -223,7 +232,21 @@ class VolumeOverlay:
             self.available = False
             return
         self._cancel_hide()
-        self.hide_job = self.root.after(VISIBLE_MS, self.hide)
+        self.hide_job = self.root.after(HOLD_MS, self._fade, time.monotonic() + HOLD_MS / 1000)
+
+    def _fade(self, started):
+        self.hide_job = None
+        fraction = max(0, 1 - (time.monotonic() - started) * 1000 / FADE_MS)
+        if fraction <= 0:
+            self.hide()
+            return
+        try:
+            self.window.set_opacity(round(255 * min(fraction, 1)))
+        except OSError:
+            logging.exception('Could not fade the volume overlay')
+            self.hide()
+            return
+        self.hide_job = self.root.after(FADE_FRAME_MS, self._fade, started)
 
     def _cancel_hide(self):
         if self.hide_job is not None:

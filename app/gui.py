@@ -14,7 +14,7 @@ from PIL import Image
 import serial
 from serial.tools import list_ports
 
-from audioSessions import active_app, get_apps, setAppValue, setVolume, update_volume_levels
+from audioSessions import foreground_window, get_apps, setAppValue, setVolume, update_volume_levels
 from configManager import loadConfig, saveConfig
 from media import (choose_session, windows_cover, media_kind, render_media,
                         encode_rgb565)
@@ -23,6 +23,7 @@ from pot_filter import PotFilter
 from volume_overlay import VolumeOverlay
 from paths import BASE, DATA
 from version import VERSION
+from patch_notes import PATCH_NOTES, github_patch_notes
 import cloud_update
 import desktop_settings
 
@@ -49,8 +50,11 @@ class MixerApp(ctk.CTk):
         self.minsize(840, 660)
         self.configure(fg_color='#101217')
         self.assignments = loadConfig()
+        self.faders_enabled = self.assignments.pop('faders_enabled')
         self.update_busy = False
         self.update_available = False
+        self.notes_loading = False
+        self.notes_loaded = False
         self.events = queue.Queue()
         self.volume_overlay = VolumeOverlay(self)
         self.stop_event = threading.Event()
@@ -62,7 +66,6 @@ class MixerApp(ctk.CTk):
         self.last_values = {}
         self.settings_epoch = 0
         self.last_volume_apply = 0.0
-        self.faders_enabled = False  # Safety: floating ADC pins must never change volume.
         self.serial_online = False
         self.cover_image = None
         self.build_ui()
@@ -100,8 +103,16 @@ class MixerApp(ctk.CTk):
         self.state_text = ctk.CTkLabel(panel, text='Not connected', font=('Segoe UI', 12), text_color='#9ea9bd')
         self.state_text.pack(side='left', padx=7)
 
-        body = ctk.CTkFrame(self, fg_color='transparent')
-        body.pack(fill='both', expand=True, padx=30, pady=(0, 16))
+        self.tabs = ctk.CTkTabview(self, fg_color='#101217', command=self.on_tab_changed)
+        self.tabs.pack(fill='both', expand=True, padx=24, pady=(0, 12))
+        body = self.tabs.add('Mixer')
+        self.build_settings(self.tabs.add('Settings'))
+        notes = self.tabs.add('Patch Notes')
+        self.notes_status = ctk.CTkLabel(notes, text='', text_color='#8290a8')
+        self.notes_status.pack(anchor='w', padx=12)
+        self.notes_history = ctk.CTkScrollableFrame(notes, fg_color='#1a1e27', corner_radius=16)
+        self.notes_history.pack(fill='both', expand=True, pady=4)
+        self.render_patch_notes(PATCH_NOTES)
         left = ctk.CTkFrame(body, fg_color='#1a1e27', corner_radius=16)
         left.pack(side='left', fill='both', expand=True, padx=(0, 10))
         right = ctk.CTkFrame(body, width=335, fg_color='#1a1e27', corner_radius=16)
@@ -115,23 +126,14 @@ class MixerApp(ctk.CTk):
             item = ctk.CTkFrame(left, fg_color='#242a36', corner_radius=12)
             item.pack(fill='x', padx=20, pady=7)
             ctk.CTkLabel(item, text=f'FADER 0{i}', font=('Segoe UI', 12, 'bold'), text_color='#bdc8dc').pack(anchor='w', padx=15, pady=(10,3))
-            menu = ctk.CTkComboBox(item, height=32, values=['master','foreground'], fg_color='#303849', border_color='#48556b')
+            menu = ctk.CTkComboBox(item, height=32, values=['master','foreground'],
+                                   fg_color='#303849', border_color='#48556b', command=self.on_mapping_selected)
             menu.set(self.assignments.get(key, 'master'))
             menu.pack(fill='x', padx=14, pady=(0,8)); self.menus[key]=menu
             row=ctk.CTkFrame(item, fg_color='transparent'); row.pack(fill='x', padx=14, pady=(0,11))
             bar=ctk.CTkProgressBar(row, height=7, progress_color='#62a8ff', fg_color='#384155')
             bar.set(0); bar.pack(side='left', fill='x', expand=True, pady=8); self.bars[key]=bar
             pct=ctk.CTkLabel(row, text='--%', width=47, text_color='#adbad0'); pct.pack(side='right', padx=(11,0)); self.pcts[key]=pct
-        self.fader_switch = ctk.CTkSwitch(
-            left, text='Enable physical volume controls',
-            command=self.on_fader_toggle, onvalue=True, offvalue=False,
-            text_color='#e4e9f4', progress_color='#387af0')
-        self.fader_switch.pack(anchor='w', padx=23, pady=(12, 2))
-        self.fader_switch.deselect()
-        self.fader_notice = ctk.CTkLabel(
-            left, text='OFF — safe while potentiometers are disconnected',
-            font=('Segoe UI', 11), text_color='#ffc075')
-        self.fader_notice.pack(anchor='w', padx=23, pady=(0, 4))
         actions = ctk.CTkFrame(left, fg_color='transparent'); actions.pack(fill='x', padx=20, pady=(7,5))
         ctk.CTkButton(actions, text='Save mappings', height=34, command=self.save_settings, fg_color='#387af0').pack(side='left', padx=(0,8))
         ctk.CTkButton(actions, text='Refresh apps', height=34, command=self.refresh_apps, fg_color='#30394b').pack(side='left')
@@ -148,12 +150,51 @@ class MixerApp(ctk.CTk):
         self.artist_label = ctk.CTkLabel(right, text='Play something to see its cover', font=('Segoe UI', 12), text_color='#91a1b7', wraplength=260)
         self.artist_label.pack(padx=18)
         ctk.CTkLabel(right, text='Cover art via Windows · no Spotify login', font=('Segoe UI', 10), text_color='#72839b').pack(side='bottom', pady=(9,14))
-        if desktop_settings.startup_supported():
-            self.startup_switch = ctk.CTkSwitch(right, text='Start with Windows', command=self.toggle_startup,
-                                                 font=('Segoe UI', 11))
-            self.startup_switch.pack(side='bottom', pady=(0,6))
-            if desktop_settings.startup_enabled():
-                self.startup_switch.select()
+
+    def build_settings(self, tab):
+        panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
+        panel.pack(fill='x', pady=4)
+        self.startup_switch = ctk.CTkSwitch(panel, text='Start with Windows', command=self.toggle_startup)
+        self.startup_switch.pack(anchor='w', padx=24, pady=(22, 8))
+        if not desktop_settings.startup_supported():
+            self.startup_switch.configure(state='disabled')
+            ctk.CTkLabel(panel, text='Available in the installed app.', text_color='#8290a8').pack(anchor='w', padx=24)
+        elif desktop_settings.startup_enabled():
+            self.startup_switch.select()
+        self.fader_switch = ctk.CTkSwitch(
+            panel, text='Enable physical volume controls',
+            command=self.on_fader_toggle, onvalue=True, offvalue=False)
+        self.fader_switch.pack(anchor='w', padx=24, pady=(12, 22))
+        if self.faders_enabled:
+            self.fader_switch.select()
+
+    def render_patch_notes(self, notes):
+        for widget in self.notes_history.winfo_children():
+            widget.destroy()
+        for version, changes in notes:
+            ctk.CTkLabel(self.notes_history, text=version, font=('Segoe UI', 17, 'bold'),
+                         text_color='#e7ecf8').pack(anchor='w', padx=16, pady=(12, 4))
+            for change in changes:
+                ctk.CTkLabel(self.notes_history, text=change, justify='left', wraplength=650,
+                             text_color='#adbad0').pack(anchor='w', padx=16, pady=(0, 4))
+
+    def on_tab_changed(self):
+        if self.tabs.get() != 'Patch Notes' or self.notes_loading or self.notes_loaded:
+            return
+        self.notes_loading = True
+        self.notes_status.configure(text='Loading release notes from GitHub…')
+
+        def worker():
+            try:
+                self.events.put(('patch_notes', github_patch_notes()))
+            except (OSError, ValueError):
+                logging.exception('Could not load GitHub release notes')
+                self.events.put(('patch_notes', None))
+
+        threading.Thread(target=worker, name='patch-notes', daemon=True).start()
+
+    def on_mapping_selected(self, _value):
+        self.save_settings()
 
     def toggle_startup(self):
         try:
@@ -216,21 +257,31 @@ class MixerApp(ctk.CTk):
 
     def on_fader_toggle(self):
         enabled = bool(self.fader_switch.get())
-        if enabled:
-            self.assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
+        try:
+            saveConfig(self.assignments, enabled)
+        except OSError as exc:
+            if self.faders_enabled:
+                self.fader_switch.select()
+            else:
+                self.fader_switch.deselect()
+            self.status(f'Could not save settings: {exc}')
+            return
         self.settings_epoch += 1
         self.faders_enabled = enabled
         if enabled:
-            self.fader_notice.configure(text='ON — connected potentiometers now control sound', text_color='#69dfb7')
-            self.status('Volume control enabled: ensure all three potentiometers are wired', good=True)
+            self.status('Physical volume controls enabled', good=True)
         else:
             self.volume_overlay.hide()
-            self.fader_notice.configure(text='OFF — volume changes disabled', text_color='#ffc075')
             self.status('Physical faders disabled — audio is protected', good=True)
 
     def save_settings(self):
-        self.assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
-        saveConfig(self.assignments)
+        assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
+        try:
+            saveConfig(assignments, self.faders_enabled)
+        except OSError as exc:
+            self.status(f'Could not save mappings: {exc}')
+            return
+        self.assignments = assignments
         self.settings_epoch += 1
         self.volume_overlay.hide()
         self.status('Volume mappings saved', good=True)
@@ -318,45 +369,53 @@ class MixerApp(ctk.CTk):
         def audio_worker():
             import comtypes
             comtypes.CoInitialize()
-            applied = {}
             previous_values = None
-            epoch = -1
             try:
                 while not finished.is_set() and not self.stop_event.is_set():
                     try:
                         values = latest_pots.get(timeout=0.05)
                     except queue.Empty:
                         continue
-                    moved = [old != new for old, new in zip(previous_values or values, values)]
+                    old_values = previous_values or values
                     previous_values = values
                     if not self.faders_enabled:
                         continue
-                    current_epoch = self.settings_epoch
-                    if epoch != current_epoch:
-                        applied.clear()
-                        epoch = current_epoch
+                    epoch = self.settings_epoch
                     assignments = dict(self.assignments)
+                    foreground = foreground_window() if 'foreground' in assignments.values() else None
                     targets = []
                     levels = {}
                     show_overlay = False
-                    for i, value in enumerate(values, 1):
+                    for i, (old, value) in enumerate(zip(old_values, values), 1):
                         if finished.is_set() or self.stop_event.is_set() or not self.faders_enabled or self.settings_epoch != epoch:
                             break
                         mapping = assignments.get(f'pot{i}', 'master')
                         target_key = None
                         try:
-                            target = active_app() if mapping == 'foreground' else mapping
+                            target = mapping
+                            if mapping == 'foreground':
+                                target = foreground[1] if foreground else None
                             # Different knobs can address the same Windows volume.
                             target_key = (mapping == 'master', target.casefold()) if target else None
-                            if not target or applied.get(i) == (target_key, value):
+                            if not target or old == value:
                                 continue
+                            if mapping == 'foreground':
+                                show_overlay = True
+                                update_volume_levels({target_key}, levels)
+                                level = levels.get(target_key)
+                                if level is None:
+                                    continue
+                                # An absolute knob position belongs to the previous app.
+                                # Apply only its movement to the current app's volume.
+                                value = max(0, min(100, level[0] + value - old))
+                                if value == level[0]:
+                                    continue
                             if mapping == 'master':
                                 setVolume(value)
                             elif not setAppValue(target, value):
                                 continue  # session may open later
-                            applied[i] = (target_key, value)
                             levels[target_key] = (value, None)
-                            show_overlay |= moved[i - 1]
+                            show_overlay = True
                         except Exception as exc:
                             logging.exception('Volume control failed')
                             self.events.put(('status', (f'Volume control: {exc}', False)))
@@ -367,8 +426,7 @@ class MixerApp(ctk.CTk):
                             update_volume_levels({key for _, key in targets if key is not None}, levels)
                         except Exception:
                             logging.exception('Could not read current volumes for the overlay')
-                        channels = [(mapping, *levels.get(key, (None, None)))
-                                    for mapping, key in targets]
+                        channels = [(mapping, *levels.get(key, (None, None))) for mapping, key in targets]
                         self.events.put(('volume_overlay', (epoch, channels)))
             finally:
                 comtypes.CoUninitialize()
@@ -461,6 +519,14 @@ class MixerApp(ctk.CTk):
             try: typ,data=self.events.get_nowait()
             except queue.Empty: break
             if typ=='status': self.status(*data)
+            elif typ=='patch_notes':
+                self.notes_loading = False
+                if data is None:
+                    self.notes_status.configure(text='GitHub unavailable · showing bundled release notes')
+                else:
+                    self.notes_loaded = True
+                    self.render_patch_notes(data)
+                    self.notes_status.configure(text='GitHub Releases')
             elif typ=='tray_status':
                 if not self.stop_event.is_set():
                     self.set_tray_status(data)

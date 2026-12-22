@@ -1,6 +1,7 @@
 """Windows audio sessions and foreground window detection."""
 import ctypes
 from ctypes import wintypes
+import os
 from comtypes import COMError
 from pycaw.pycaw import AudioUtilities
 
@@ -16,19 +17,22 @@ def get_apps():
     return sorted(names, key=str.lower)
 
 
-def active_app():
-    """Return the executable name of the foreground window (Windows)."""
+def foreground_window():
+    """Return the foreground HWND and its executable, excluding Baffle itself."""
     user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return None
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    if not pid.value:
+    if not pid.value or pid.value == os.getpid():
         return None
     try:
         import psutil
-        return psutil.Process(pid.value).name()
+        return hwnd, psutil.Process(pid.value).name()
     except (psutil.Error, OSError):
         return None
 
@@ -45,7 +49,7 @@ def setAppValue(appName, value):
             if session.Process and session.Process.name().casefold() == appName.casefold():
                 session.SimpleAudioVolume.SetMasterVolume(max(0, min(100, value)) / 100, None)
                 found = True
-        except (OSError, AttributeError):
+        except (COMError, OSError, AttributeError):
             continue
     return found
 
