@@ -12,3 +12,4 @@ bootstrap/obj/
 hosting/manifest.json
 .firebase/
 app/config.json
+app/device.json

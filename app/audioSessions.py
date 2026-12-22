@@ -1,6 +1,7 @@
 """Windows audio sessions and foreground window detection."""
 import ctypes
 from ctypes import wintypes
+from comtypes import COMError
 from pycaw.pycaw import AudioUtilities
 
 
@@ -47,3 +48,33 @@ def setAppValue(appName, value):
         except (OSError, AttributeError):
             continue
     return found
+
+
+def update_volume_levels(targets, levels):
+    """Read current Windows levels for the overlay, keeping successful writes as fallbacks."""
+    if (True, 'master') in targets:
+        try:
+            scalar = AudioUtilities.GetSpeakers().EndpointVolume.GetMasterVolumeLevelScalar()
+            levels[True, 'master'] = (round(scalar * 100), None)
+        except (COMError, OSError, AttributeError):
+            pass
+
+    apps = {name for master, name in targets if not master}
+    if not apps:
+        return
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+    except (COMError, OSError, AttributeError):
+        return
+    for session in sessions:
+        try:
+            process = session.Process
+            name = process.name().casefold() if process else None
+            if name in apps:
+                scalar = session.SimpleAudioVolume.GetMasterVolume()
+                levels[False, name] = (round(scalar * 100), process.pid)
+                apps.remove(name)
+                if not apps:
+                    break
+        except (COMError, OSError, AttributeError):
+            continue

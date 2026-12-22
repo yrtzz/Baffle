@@ -13,12 +13,13 @@ from PIL import Image
 import serial
 from serial.tools import list_ports
 
-from audioSessions import active_app, get_apps, setAppValue, setVolume
+from audioSessions import active_app, get_apps, setAppValue, setVolume, update_volume_levels
 from configManager import loadConfig, saveConfig
 from media import (choose_session, windows_cover, media_kind, render_media,
                         encode_rgb565)
 from serial_link import SerialLink, LinkLost
 from pot_filter import PotFilter
+from volume_overlay import VolumeOverlay
 from paths import BASE, DATA
 from version import VERSION
 import cloud_update
@@ -50,6 +51,7 @@ class MixerApp(ctk.CTk):
         self.update_busy = False
         self.update_available = False
         self.events = queue.Queue()
+        self.volume_overlay = VolumeOverlay(self)
         self.stop_event = threading.Event()
         self.worker = None
         self.last_values = {}
@@ -214,6 +216,7 @@ class MixerApp(ctk.CTk):
             self.fader_notice.configure(text='ON — connected potentiometers now control sound', text_color='#69dfb7')
             self.status('Volume control enabled: ensure all three potentiometers are wired', good=True)
         else:
+            self.volume_overlay.hide()
             self.fader_notice.configure(text='OFF — volume changes disabled', text_color='#ffc075')
             self.status('Physical faders disabled — audio is protected', good=True)
 
@@ -221,11 +224,13 @@ class MixerApp(ctk.CTk):
         self.assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
         saveConfig(self.assignments)
         self.settings_epoch += 1
+        self.volume_overlay.hide()
         self.status('Volume mappings saved', good=True)
 
     def toggle_connection(self):
         if self.worker and self.worker.is_alive():
             self.stop_event.set()
+            self.volume_overlay.hide()
             self.connect_btn.configure(state='disabled', text='Closing...')
             return
         port=self.port_menu.get()
@@ -277,6 +282,7 @@ class MixerApp(ctk.CTk):
             import comtypes
             comtypes.CoInitialize()
             applied = {}
+            previous_values = None
             epoch = -1
             try:
                 while not finished.is_set() and not self.stop_event.is_set():
@@ -284,6 +290,8 @@ class MixerApp(ctk.CTk):
                         values = latest_pots.get(timeout=0.05)
                     except queue.Empty:
                         continue
+                    moved = [old != new for old, new in zip(previous_values or values, values)]
+                    previous_values = values
                     if not self.faders_enabled:
                         continue
                     current_epoch = self.settings_epoch
@@ -291,27 +299,40 @@ class MixerApp(ctk.CTk):
                         applied.clear()
                         epoch = current_epoch
                     assignments = dict(self.assignments)
+                    targets = []
+                    levels = {}
+                    show_overlay = False
                     for i, value in enumerate(values, 1):
                         if finished.is_set() or self.stop_event.is_set() or not self.faders_enabled or self.settings_epoch != epoch:
                             break
                         mapping = assignments.get(f'pot{i}', 'master')
+                        target_key = None
                         try:
                             target = active_app() if mapping == 'foreground' else mapping
-                            k = (i, mapping, target)
-                            if not target or applied.get(k) == value:
+                            # Different knobs can address the same Windows volume.
+                            target_key = (mapping == 'master', target.casefold()) if target else None
+                            if not target or applied.get(i) == (target_key, value):
                                 continue
                             if mapping == 'master':
                                 setVolume(value)
                             elif not setAppValue(target, value):
                                 continue  # session may open later
-                            # Cache only the current target for a fader.
-                            for old in list(applied):
-                                if old[0] == i:
-                                    del applied[old]
-                            applied[k] = value
+                            applied[i] = (target_key, value)
+                            levels[target_key] = (value, None)
+                            show_overlay |= moved[i - 1]
                         except Exception as exc:
                             logging.exception('Volume control failed')
                             self.events.put(('status', (f'Volume control: {exc}', False)))
+                        finally:
+                            targets.append((mapping, target_key))
+                    if show_overlay and len(targets) == len(values):
+                        try:
+                            update_volume_levels({key for _, key in targets if key is not None}, levels)
+                        except Exception:
+                            logging.exception('Could not read current volumes for the overlay')
+                        channels = [(mapping, *levels.get(key, (None, None)))
+                                    for mapping, key in targets]
+                        self.events.put(('volume_overlay', (epoch, channels)))
             finally:
                 comtypes.CoUninitialize()
 
@@ -389,6 +410,7 @@ class MixerApp(ctk.CTk):
             self.events.put(('closed', None))
 
     def process_events(self):
+        overlay_channels = None
         while True:
             try: typ,data=self.events.get_nowait()
             except queue.Empty: break
@@ -406,6 +428,10 @@ class MixerApp(ctk.CTk):
                     key=f'pot{i}'
                     self.bars[key].set(value/100)
                     self.pcts[key].configure(text=f'{value}%')
+            elif typ=='volume_overlay':
+                epoch, channels = data
+                if epoch == self.settings_epoch:
+                    overlay_channels = channels
             elif typ=='button':
                 self.status(f'Button {data} pressed · media shortcut sent',good=True)
             elif typ=='idle':
@@ -436,11 +462,16 @@ class MixerApp(ctk.CTk):
                 self.update_btn.configure(state='normal', text='Check updates', fg_color='#2b3547')
                 self.update_available = False
             elif typ=='closed':
+                overlay_channels = None
+                self.volume_overlay.hide()
                 self.connect_btn.configure(state='normal',text='Connect')
+        if overlay_channels is not None and self.faders_enabled and not self.stop_event.is_set():
+            self.volume_overlay.show(overlay_channels)
         self.after(100,self.process_events)
 
     def close(self):
         self.stop_event.set()
+        self.volume_overlay.close()
         self.destroy()
 
 if __name__=='__main__':
