@@ -6,6 +6,11 @@ from urllib.request import Request, urlopen
 
 # Bundled history is available before the first request and when offline.
 PATCH_NOTES = (
+    ('1.0.5', (
+        'My Screens imports local pictures and GIFs with a circular preview.',
+        'Press Previous and Next together to switch between your screen and album art.',
+        'Updated controller firmware adds smoother USB GIF playback, caches the last GIF, and rotates the display 180°.',
+    )),
     ('1.0.4', (
         'Reduced idle potentiometer jitter and added a fade-out to the volume overlay.',
         'Added Settings and Patch Notes with automatic GitHub release notes.',

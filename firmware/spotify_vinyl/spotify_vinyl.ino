@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <WiFi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
 #include <math.h>
@@ -7,6 +8,7 @@
 #include <freertos/semphr.h>
 #include <driver/spi_master.h>
 #include <esp_idf_version.h>
+#include <esp_random.h>
 
 // Same wiring as your working display test.
 #define TFT_SCLK 12
@@ -77,8 +79,15 @@ void sendControlsIfNeeded() {
 
 // Independent high-priority control polling, even while a COV3 frame is arriving.
 void controlsTask(void*) {
+  uint32_t announced = millis() - 2000;
   for (;;) {
     sendControlsIfNeeded();
+    if (millis() - announced >= 2000) {
+      sendLine("CAP,ANMUSB1");
+      sendLine("CAP,ANMUSB2");
+      sendLine("CAP,ANMCACHE1");
+      announced = millis();
+    }
     vTaskDelay(pdMS_TO_TICKS(5) ? pdMS_TO_TICKS(5) : 1);
   }
 }
@@ -86,6 +95,9 @@ void controlsTask(void*) {
 constexpr int W = 240;
 constexpr int H = 240;
 constexpr int PIXELS = W * H;
+constexpr uint8_t LCD_ROTATION = 2; // Panel is mounted upside down.
+constexpr int COMPACT_SIDE = 120;
+constexpr size_t COMPACT_IMAGE_BYTES = COMPACT_SIDE * COMPACT_SIDE * sizeof(uint16_t);
 constexpr float DEGREES_PER_SECOND = 12.0f; // Change to 8.0 for slower, 20.0 for faster
 constexpr uint32_t TARGET_FRAME_MS = 8;  // measured from the start of rendering
 constexpr uint32_t LCD_SPI_HZ = 80000000;  // user-tested 80 MHz
@@ -118,6 +130,31 @@ uint32_t fadeStarted = 0;
 bool fading = false;
 volatile bool newCoverReady = false;
 portMUX_TYPE coverMux = portMUX_INITIALIZER_UNLOCKED;
+constexpr uint8_t MAX_ANIMATION_FRAMES = 24;
+constexpr uint8_t MAX_COMPACT_FRAMES = 96;
+constexpr uint32_t MAX_ANIMATION_MS = 6000;
+constexpr uint16_t ANIMATION_PORT = 40404;
+struct WifiSettings {
+  char ssid[33];
+  char password[65];
+};
+QueueHandle_t wifiSettingsQueue = nullptr;
+uint8_t* pendingAnimation = nullptr;
+bool pendingAnimationCompact = false;
+uint32_t pendingAnimationSize = 0;
+uint32_t pendingAnimationCrc = 0;
+uint32_t cachedAnimationSize = 0;
+uint32_t cachedAnimationCrc = 0;
+bool resumeCachedAnimation = false;
+
+static uint16_t readLe16(const uint8_t* bytes) {
+  return (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+}
+
+static uint32_t readLe32(const uint8_t* bytes) {
+  return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
 
 // The receiver runs on the other ESP32-S3 core and never modifies the
 // currently displayed cover or the framebuffer used by the renderer.
@@ -148,6 +185,67 @@ static bool receiveExactly(uint8_t* dst, size_t size) {
   return true;
 }
 
+static bool animationSizeValid(uint32_t size, bool compact) {
+  const size_t bytes = compact ? COMPACT_IMAGE_BYTES : IMAGE_BYTES;
+  const uint16_t maxFrames = compact ? MAX_COMPACT_FRAMES : MAX_ANIMATION_FRAMES;
+  return size >= bytes + 4 && size <= 2 + maxFrames * (2 + bytes);
+}
+
+static bool acceptAnimation(uint8_t* clip, uint32_t size, uint32_t crc, bool compact) {
+  if (crc32_bytes(clip, size) != crc) return false;
+  const size_t bytes = compact ? COMPACT_IMAGE_BYTES : IMAGE_BYTES;
+  const uint16_t maxFrames = compact ? MAX_COMPACT_FRAMES : MAX_ANIMATION_FRAMES;
+  const uint16_t count = readLe16(clip);
+  if (!count || count > maxFrames || size != 2 + count * (2 + bytes)) return false;
+  uint32_t duration = 0;
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint16_t frameMs = readLe16(clip + 2 + 2 * i);
+    if (frameMs < 50) return false;
+    duration += frameMs;
+  }
+  if (duration > MAX_ANIMATION_MS) return false;
+  portENTER_CRITICAL(&coverMux);
+  uint8_t* oldPending = pendingAnimation;
+  pendingAnimation = clip;
+  pendingAnimationCompact = compact;
+  pendingAnimationSize = size;
+  pendingAnimationCrc = crc;
+  portEXIT_CRITICAL(&coverMux);
+  heap_caps_free(oldPending);
+  return true;
+}
+
+static void receiveUsbAnimation(bool compact) {
+  uint8_t header[8];
+  if (!receiveExactly(header, sizeof(header))) { sendLine("ERR_ANIMATION_HEADER"); return; }
+  const uint32_t size = readLe32(header);
+  if (!animationSizeValid(size, compact)) { sendLine("ERR_ANIMATION_LENGTH"); return; }
+  uint8_t* clip = (uint8_t*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!clip) {
+    uint8_t discard[1024];
+    for (size_t offset = 0; offset < size;) {
+      const size_t count = min(sizeof(discard), (size_t)size - offset);
+      if (!receiveExactly(discard, count)) { sendLine("ERR_ANIMATION_TIMEOUT"); return; }
+      offset += count;
+    }
+    sendLine("ERR_ANIMATION_MEMORY");
+    return;
+  }
+  if (!receiveExactly(clip, size) || !acceptAnimation(clip, size, readLe32(header + 4), compact)) {
+    heap_caps_free(clip);
+    sendLine("ERR_ANIMATION_DATA");
+    return;
+  }
+  for (;;) {
+    portENTER_CRITICAL(&coverMux);
+    const bool waiting = pendingAnimation == clip;
+    portEXIT_CRITICAL(&coverMux);
+    if (!waiting) break;
+    vTaskDelay(1);
+  }
+  sendLine("OK");
+}
+
 void receiverTask(void*) {
   uint8_t magic[4] = {0, 0, 0, 0};
   for (;;) {
@@ -155,6 +253,43 @@ void receiverTask(void*) {
     if (byteRead < 0) { vTaskDelay(1); continue; }
     magic[0] = magic[1]; magic[1] = magic[2];
     magic[2] = magic[3]; magic[3] = (uint8_t)byteRead;
+    if (memcmp(magic, "GON1", 4) == 0) {
+      memset(magic, 0, sizeof(magic));
+      uint8_t key[8];
+      if (!receiveExactly(key, sizeof(key))) { sendLine("ERR_ANIMATION_HEADER"); continue; }
+      const uint32_t size = readLe32(key);
+      const uint32_t crc = readLe32(key + 4);
+      portENTER_CRITICAL(&coverMux);
+      const bool found = size > 0 && size == cachedAnimationSize && crc == cachedAnimationCrc &&
+                         pendingAnimation == nullptr;
+      if (found) resumeCachedAnimation = true;
+      portEXIT_CRITICAL(&coverMux);
+      sendLine(found ? "OK" : "ERR_NO_ANIMATION");
+      continue;
+    }
+    if (memcmp(magic, "GIF1", 4) == 0 || memcmp(magic, "GIF2", 4) == 0) {
+      const bool compact = magic[3] == '2';
+      memset(magic, 0, sizeof(magic));
+      receiveUsbAnimation(compact);
+      continue;
+    }
+    if (memcmp(magic, "WIF1", 4) == 0) {
+      memset(magic, 0, sizeof(magic));
+      uint8_t lengths[2];
+      WifiSettings settings = {};
+      if (!receiveExactly(lengths, sizeof(lengths)) || lengths[0] == 0 ||
+          lengths[0] > 32 || lengths[1] > 64 ||
+          !receiveExactly((uint8_t*)settings.ssid, lengths[0]) ||
+          !receiveExactly((uint8_t*)settings.password, lengths[1])) {
+        sendLine("ERR_WIFI_SETTINGS");
+      } else if (wifiSettingsQueue) {
+        xQueueOverwrite(wifiSettingsQueue, &settings);
+        sendLine("OK");
+      } else {
+        sendLine("ERR_WIFI_UNAVAILABLE");
+      }
+      continue;
+    }
     if (memcmp(magic, "COV3", 4) != 0) continue;
     memset(magic, 0, sizeof(magic));
 
@@ -190,6 +325,102 @@ void receiverTask(void*) {
   }
 }
 
+static bool receiveNetwork(WiFiClient& client, uint8_t* data, size_t size, uint32_t started) {
+  uint32_t lastByte = millis();
+  size_t received = 0;
+  while (received < size && millis() - started < 15000 && millis() - lastByte < 2000) {
+    const int available = client.available();
+    if (available > 0) {
+      const int count = client.read(data + received, min((size_t)available, size - received));
+      if (count > 0) {
+        received += count;
+        lastByte = millis();
+      }
+    } else {
+      if (!client.connected()) break;
+      vTaskDelay(1);
+    }
+  }
+  return received == size;
+}
+
+static bool receiveAnimation(WiFiClient& client, const uint8_t* token) {
+  const uint32_t started = millis();
+  uint8_t header[28];
+  if (!receiveNetwork(client, header, sizeof(header), started) ||
+      memcmp(header, "ANM1", 4) != 0 || memcmp(header + 4, token, 16) != 0) return false;
+  const uint32_t size = readLe32(header + 20);
+  if (!animationSizeValid(size, false)) return false;
+
+  uint8_t* clip = (uint8_t*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!clip) return false;
+  if (!receiveNetwork(client, clip, size, started) || !acceptAnimation(clip, size, readLe32(header + 24), false)) {
+    heap_caps_free(clip);
+    return false;
+  }
+  return true;
+}
+
+void wifiAnimationTask(void*) {
+  WiFiServer server(ANIMATION_PORT);
+  WifiSettings settings;
+  uint8_t token[16];
+  char onlineLine[64] = {};
+  bool connecting = false;
+  bool online = false;
+  uint32_t started = 0;
+  uint32_t announced = millis() - 2000;
+  for (;;) {
+    if (millis() - announced >= 2000) {
+      sendLine("CAP,ANM1");
+      if (online) sendLine(onlineLine);
+      announced = millis();
+    }
+    if (xQueueReceive(wifiSettingsQueue, &settings, 0) == pdTRUE) {
+      if (online) server.end();
+      WiFi.persistent(false);
+      WiFi.mode(WIFI_STA);
+      WiFi.disconnect();
+      WiFi.begin(settings.ssid, settings.password);
+      memset(&settings, 0, sizeof(settings));
+      online = false;
+      connecting = true;
+      started = millis();
+    }
+    if (connecting && WiFi.status() == WL_CONNECTED) {
+      esp_fill_random(token, sizeof(token));
+      char hexToken[33];
+      for (size_t i = 0; i < sizeof(token); ++i) {
+        snprintf(hexToken + i * 2, 3, "%02x", token[i]);
+      }
+      server.begin();
+      snprintf(onlineLine, sizeof(onlineLine), "WIFI,%s,%s", WiFi.localIP().toString().c_str(), hexToken);
+      sendLine(onlineLine);
+      online = true;
+      connecting = false;
+    } else if (connecting && millis() - started > 15000) {
+      WiFi.mode(WIFI_OFF);
+      connecting = false;
+      sendLine("WIFI,FAILED");
+    }
+    if (online) {
+      if (WiFi.status() != WL_CONNECTED) {
+        server.end();
+        WiFi.mode(WIFI_OFF);
+        online = false;
+        sendLine("WIFI,FAILED");
+      } else {
+        WiFiClient client = server.available();
+        if (client) {
+          client.print(receiveAnimation(client, token) ? "OK\n" : "ERR\n");
+          client.stop();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
+  }
+}
+
 void showMessage(const char* line1, const char* line2) {
   tft.fillScreen(GC9A01A_BLACK);
   tft.setTextColor(GC9A01A_WHITE);
@@ -213,7 +444,7 @@ void resumeAdafruit() {
   // No IDF device may remain bound to the bus when Arduino SPI resumes.
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.begin();
-  tft.setRotation(0);
+  tft.setRotation(LCD_ROTATION);
   tft.setSPISpeed(LCD_SPI_HZ);
 }
 
@@ -474,7 +705,7 @@ void setup() {
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.begin();
   tft.setSPISpeed(LCD_SPI_HZ);
-  tft.setRotation(0);
+  tft.setRotation(LCD_ROTATION);
   showMessage("AUDIO MIXER", "Starting vinyl...");
 
   // Allocate all three buffers in PSRAM if enabled in Arduino board settings;
@@ -507,14 +738,38 @@ void setup() {
     sendLine("ERR_CONTROLS_TASK");
   }
   beginDmaDisplay();
+  wifiSettingsQueue = xQueueCreate(1, sizeof(WifiSettings));
+  if (wifiSettingsQueue && xTaskCreatePinnedToCore(wifiAnimationTask, "wifi_animation", 6144, nullptr, 1,
+                                                  nullptr, 0) != pdPASS) {
+    vQueueDelete(wifiSettingsQueue);
+    wifiSettingsQueue = nullptr;
+  }
   sendLine("READY");
   statsSince = millis();
 }
 
 void loop() {
   if (!cover || !frame || !incoming || !previousCover) { delay(1000); return; }
+  static uint8_t* animation = nullptr;
+  static bool animationCompact = false;
+  static bool animationPlaying = false;
+  static uint16_t animationIndex = 0;
+  static uint32_t nextAnimationFrame = 0;
+  uint8_t* previousAnimation = nullptr;
   portENTER_CRITICAL(&coverMux);
+  if (pendingAnimation) {
+    previousAnimation = animation;
+    animation = pendingAnimation;
+    animationCompact = pendingAnimationCompact;
+    cachedAnimationSize = pendingAnimationSize;
+    cachedAnimationCrc = pendingAnimationCrc;
+    pendingAnimation = nullptr;
+    animationPlaying = true;
+    animationIndex = 0;
+    nextAnimationFrame = millis();
+  }
   if (newCoverReady) {
+    animationPlaying = false;
     // Copy old image before releasing incoming to the receiver task.
     // This preserves the prior image even when the next track is uploaded.
     const bool hadPrevious = hasCover;
@@ -530,7 +785,44 @@ void loop() {
     newCoverReady = false;
     // Keep rotation angle continuous between tracks.
   }
+  if (resumeCachedAnimation) {
+    resumeCachedAnimation = false;
+    animationPlaying = animation != nullptr;
+    animationIndex = 0;
+    nextAnimationFrame = millis();
+  }
   portEXIT_CRITICAL(&coverMux);
+  heap_caps_free(previousAnimation);
+  if (animationPlaying) {
+    const uint32_t now = millis();
+    if (!dmaFault && (int32_t)(now - nextAnimationFrame) >= 0) {
+      const uint16_t count = readLe16(animation);
+      const uint8_t* pixels = animation + 2 + 2 * count;
+      if (now - nextAnimationFrame > MAX_ANIMATION_MS) nextAnimationFrame = now;
+      uint16_t due;
+      do {
+        due = animationIndex;
+        nextAnimationFrame += readLe16(animation + 2 + 2 * due);
+        animationIndex = (animationIndex + 1) % count;
+      } while ((int32_t)(now - nextAnimationFrame) >= 0);
+      if (animationCompact) {
+        const uint16_t* small = reinterpret_cast<const uint16_t*>(pixels + COMPACT_IMAGE_BYTES * due);
+        for (int y = 0; y < COMPACT_SIDE; ++y) {
+          uint16_t* row = frame + 2 * y * W;
+          for (int x = 0; x < COMPACT_SIDE; ++x) {
+            row[2 * x] = row[2 * x + 1] = *small++;
+          }
+          memcpy(row + W, row, W * sizeof(uint16_t));
+        }
+      } else {
+        memcpy(frame, pixels + IMAGE_BYTES * due, IMAGE_BYTES);
+      }
+      pushFrame();
+    } else {
+      delay(1);
+    }
+    return;
+  }
 
   if (hasCover && !dmaFault && millis() - lastFrame >= TARGET_FRAME_MS) {
     const float degrees = fmodf(

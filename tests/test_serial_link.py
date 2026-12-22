@@ -6,6 +6,7 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from serial_link import SerialLink, LinkLost
@@ -127,6 +128,46 @@ class LinkTests(unittest.TestCase):
         link.send_frame(bytes([7]) * 115200)
         self.assertEqual(len(esp.writes), 4)
         self.assertEqual(seen, ['READY'])
+
+    def test_usb_animation_upload_keeps_receiving_controls(self):
+        esp, _, seen, controls, link = self.setup_link(b'')
+        data = b'x' * 115204
+        errors = []
+
+        def upload():
+            try:
+                link.send_animation(data, compact=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        sender = threading.Thread(target=upload, daemon=True)
+        sender.start()
+        try:
+            self.assertTrue(esp.writing.wait(1))
+            esp.feed(b'POT,25,50,75\nBTN,3\n')
+            self.assertTrue(controls.wait(1))
+        finally:
+            esp.release.set()
+            esp.feed(b'OK\n')
+            sender.join(2)
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(esp.writes[0], b'GIF2' + struct.pack('<II', len(data), zlib.crc32(data)))
+        self.assertEqual(b''.join(esp.writes[1:]), data)
+        self.assertLessEqual(max(map(len, esp.writes[1:])), 32768)
+        self.assertEqual(seen, ['POT,25,50,75', 'BTN,3'])
+
+    def test_usb_gif_resume_distinguishes_cache_hit_and_miss(self):
+        esp, _, _, _, link = self.setup_link()
+        signature = (115204, 42)
+        for response, expected in ((b'OK\n', True), (b'ERR_NO_ANIMATION\n', False)):
+            def write_and_reply(data):
+                esp.feed(response)
+                return len(data)
+
+            with patch.object(esp, 'write', side_effect=write_and_reply) as write:
+                self.assertIs(link.resume_animation(signature), expected)
+                write.assert_called_once_with(b'GON1' + struct.pack('<II', *signature))
 
 
 if __name__ == '__main__':

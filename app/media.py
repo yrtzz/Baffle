@@ -207,11 +207,12 @@ def placeholder_image(title, artist=''):
     return im
 
 
-def encode_rgb565(image):
-    image = ImageOps.fit(image.convert('RGB'), (240, 240), method=Image.Resampling.LANCZOS)
+def encode_rgb565(image, size=(240, 240)):
+    image = ImageOps.fit(image.convert('RGB'), size, method=Image.Resampling.LANCZOS)
     raw = image.tobytes()
-    out = bytearray(240*240*2)
-    for i in range(240*240):
+    pixels = size[0] * size[1]
+    out = bytearray(pixels * 2)
+    for i in range(pixels):
         k = i*3
         v = ((raw[k] >> 3) << 11) | ((raw[k+1] >> 2) << 5) | (raw[k+2] >> 3)
         struct.pack_into('<H', out, i*2, v)

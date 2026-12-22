@@ -67,6 +67,45 @@ class SerialLink:
             raise LinkLost('Disconnected')
 
     def send_frame(self, frame):
+        self._send(lambda: write_frame(self.esp, frame))
+
+    def send_animation(self, data, *, compact=False):
+        header = (b'GIF2' if compact else b'GIF1') + struct.pack('<II', len(data), zlib.crc32(data))
+
+        def write_animation():
+            if self.esp.write(header) != len(header):
+                raise LinkLost('Incomplete GIF header')
+            view = memoryview(data)
+            for offset in range(0, len(view), 32768):
+                self.check()
+                chunk = view[offset:offset + 32768]
+                if self.esp.write(chunk) != len(chunk):
+                    raise LinkLost('Incomplete GIF data')
+            self.esp.flush()
+
+        self._send(write_animation)
+
+    def configure_wifi(self, ssid, password):
+        packet = b'WIF1' + bytes((len(ssid), len(password))) + ssid + password
+
+        def send_settings():
+            if self.esp.write(packet) != len(packet):
+                raise LinkLost('Incomplete Wi-Fi configuration')
+            self.esp.flush()
+
+        self._send(send_settings)
+
+    def resume_animation(self, signature):
+        request = b'GON1' + struct.pack('<II', *signature)
+
+        def write_resume():
+            if self.esp.write(request) != len(request):
+                raise LinkLost('Incomplete GIF resume command')
+            self.esp.flush()
+
+        return self._send(write_resume, allow_cache_miss=True)
+
+    def _send(self, write, *, allow_cache_miss=False):
         self.check()
         response = queue.Queue()
         with self.lock:
@@ -75,7 +114,7 @@ class SerialLink:
             self.pending = response
         try:
             try:
-                write_frame(self.esp, frame)
+                write()
             except Exception as exc:
                 raise LinkLost(f'Serial write failed; reconnect: {exc}') from exc
             deadline = time.monotonic() + 8
@@ -86,7 +125,9 @@ class SerialLink:
                 except queue.Empty:
                     continue
                 if line == 'OK':
-                    return
+                    return True
+                if allow_cache_miss and line == 'ERR_NO_ANIMATION':
+                    return False
                 raise RuntimeError('ESP32: ' + line)
             # A late OK cannot be safely associated with a subsequent COV3 frame.
             raise LinkLost('ESP32 did not send OK; reconnect')

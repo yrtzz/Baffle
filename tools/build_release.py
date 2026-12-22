@@ -21,7 +21,8 @@ dist.mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="audiometer-build-") as tmp:
     stage = Path(tmp)
     app = stage/"app"
-    shutil.copytree(ROOT/"app", app, ignore=shutil.ignore_patterns("__pycache__", "config.json", "*.log"))
+    shutil.copytree(ROOT/"app", app, ignore=shutil.ignore_patterns(
+        "__pycache__", "config.json", "device.json", "screens", "screen_settings.json", "*.log"))
     (app/"version.py").write_text(f'VERSION = "{version}"\n', encoding="utf-8")
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
            "--windowed", "--name", "AudioMeter", "--distpath", str(stage/"dist"),

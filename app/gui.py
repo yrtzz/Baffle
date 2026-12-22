@@ -7,7 +7,9 @@ import time
 import traceback
 import logging
 import sys
+import zlib
 from pathlib import Path
+from tkinter import filedialog
 
 import customtkinter as ctk
 from PIL import Image
@@ -26,6 +28,8 @@ from version import VERSION
 from patch_notes import PATCH_NOTES, github_patch_notes
 import cloud_update
 import desktop_settings
+import custom_screens
+from animation_link import MAX_GIF_BYTES, encode_animation, send_animation
 
 BAUD = 921600
 logging.basicConfig(filename=str(DATA/'mixer_debug.log'), level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', encoding='utf-8')
@@ -68,6 +72,13 @@ class MixerApp(ctk.CTk):
         self.last_volume_apply = 0.0
         self.serial_online = False
         self.cover_image = None
+        self.screen_choice, custom_active = custom_screens.load_selection()
+        self.active_screen = self.screen_choice if custom_active else None
+        self.screen_preview = None
+        self.screen_shortcut = custom_screens.ScreenShortcut()
+        self.wifi_requests = queue.SimpleQueue()
+        self.wifi_ready = False
+        self.usb_animation_ready = False
         self.build_ui()
         self.refresh_ports()
         self.refresh_apps()
@@ -106,6 +117,7 @@ class MixerApp(ctk.CTk):
         self.tabs = ctk.CTkTabview(self, fg_color='#101217', command=self.on_tab_changed)
         self.tabs.pack(fill='both', expand=True, padx=24, pady=(0, 12))
         body = self.tabs.add('Mixer')
+        self.build_screens(self.tabs.add('My Screens'))
         self.build_settings(self.tabs.add('Settings'))
         notes = self.tabs.add('Patch Notes')
         self.notes_status = ctk.CTkLabel(notes, text='', text_color='#8290a8')
@@ -150,6 +162,130 @@ class MixerApp(ctk.CTk):
         self.artist_label = ctk.CTkLabel(right, text='Play something to see its cover', font=('Segoe UI', 12), text_color='#91a1b7', wraplength=260)
         self.artist_label.pack(padx=18)
         ctk.CTkLabel(right, text='Cover art via Windows · no Spotify login', font=('Segoe UI', 10), text_color='#72839b').pack(side='bottom', pady=(9,14))
+
+    def build_screens(self, tab):
+        panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
+        panel.pack(fill='both', expand=True, pady=4)
+        self.screen_preview_label = ctk.CTkLabel(panel, text='Import a picture', width=210, height=210)
+        self.screen_preview_label.pack(pady=(20, 10))
+        self.screen_menu = ctk.CTkOptionMenu(panel, values=['No pictures'], width=260,
+                                             command=self.select_screen)
+        self.screen_menu.pack(pady=5)
+        actions = ctk.CTkFrame(panel, fg_color='transparent')
+        actions.pack(pady=8)
+        ctk.CTkButton(actions, text='Import picture', command=self.import_screen).pack(side='left', padx=5)
+        self.screen_toggle = ctk.CTkButton(actions, text='Show my screen', command=self.toggle_screen)
+        self.screen_toggle.pack(side='left', padx=5)
+        self.wifi_button = ctk.CTkButton(actions, text='Connect Wi-Fi', command=self.configure_screen_wifi,
+                                         state='disabled')
+        self.wifi_button.pack(side='left', padx=5)
+        self.wifi_status = ctk.CTkLabel(panel, text='GIF playback requires updated controller firmware.',
+                                        text_color='#8290a8')
+        self.wifi_status.pack()
+        ctk.CTkLabel(panel, text='GIFs up to 5 MB · first 6 seconds play on the controller.',
+                     text_color='#8290a8').pack()
+        ctk.CTkLabel(panel, text='Press Previous + Next together on the controller to switch screens.',
+                     text_color='#adbad0').pack(pady=(2, 8))
+        self.screen_status = ctk.CTkLabel(panel, text='', text_color='#adbad0')
+        self.screen_status.pack(pady=(0, 12))
+        self.refresh_screens()
+
+    def refresh_screens(self):
+        self.screen_items = {path.stem: path for path in custom_screens.library_paths()}
+        if self.screen_choice not in self.screen_items.values():
+            self.screen_choice = next(iter(self.screen_items.values()), None)
+        self.screen_menu.configure(values=list(self.screen_items) or ['No pictures'],
+                                   state='normal' if self.screen_items else 'disabled')
+        self.screen_menu.set(self.screen_choice.stem if self.screen_choice else 'No pictures')
+        self.screen_toggle.configure(state='normal' if self.screen_choice else 'disabled',
+                                     text='Back to album art' if self.active_screen else 'Show my screen')
+        self.update_screen_status()
+        if self.screen_choice:
+            try:
+                preview = custom_screens.circular_preview(self.screen_choice)
+                self.screen_preview = ctk.CTkImage(preview, size=(210, 210))
+                self.screen_preview_label.configure(image=self.screen_preview, text='')
+            except (OSError, ValueError):
+                self.screen_preview_label.configure(image=None, text='Preview unavailable')
+
+    def import_screen(self):
+        path = filedialog.askopenfilename(parent=self, title='Import picture',
+                                          filetypes=custom_screens.PICTURE_FILETYPES)
+        if not path:
+            return
+        try:
+            choice = custom_screens.import_picture(path)
+        except (OSError, ValueError, EOFError, Image.DecompressionBombError) as exc:
+            self.screen_status.configure(text=f'Could not import picture: {exc}')
+            return
+        self.apply_screen_choice(choice, self.active_screen is not None)
+
+    def select_screen(self, name):
+        self.apply_screen_choice(self.screen_items[name], self.active_screen is not None)
+
+    def apply_screen_choice(self, choice, active):
+        try:
+            if active and choice.suffix == '.gif' and choice.stat().st_size > MAX_GIF_BYTES:
+                self.refresh_screens()
+                self.screen_status.configure(text='Choose a GIF no larger than 5 MB.')
+                return
+            custom_screens.save_selection(choice, active)
+        except OSError as exc:
+            self.refresh_screens()
+            self.screen_status.configure(text=f'Could not save screen: {exc}')
+            return
+        self.screen_choice = choice
+        self.active_screen = choice if active else None
+        self.refresh_screens()
+
+    def toggle_screen(self):
+        if self.screen_choice is None:
+            self.status('Import a picture in My Screens first')
+            return
+        self.apply_screen_choice(self.screen_choice, self.active_screen is None)
+
+    def update_screen_status(self):
+        if self.active_screen is None:
+            text = 'Album art is selected'
+        elif self.active_screen.suffix == '.gif' and not (self.usb_animation_ready or self.wifi_ready):
+            text = 'GIF selected · update controller firmware to play it over USB'
+        else:
+            text = 'My screen is selected'
+        self.screen_status.configure(text=text)
+
+    def configure_screen_wifi(self):
+        dialog = ctk.CTkToplevel(self)
+        dialog.title('Controller Wi-Fi')
+        dialog.transient(self)
+        dialog.grab_set()
+        ctk.CTkLabel(dialog, text='Use a 2.4 GHz Wi-Fi network on the same router as this PC.').pack(padx=20, pady=(16, 8))
+        ssid = ctk.CTkEntry(dialog, placeholder_text='Wi-Fi name', width=280)
+        ssid.pack(pady=5)
+        password = ctk.CTkEntry(dialog, placeholder_text='Wi-Fi password', show='*', width=280)
+        password.pack(pady=5)
+        error = ctk.CTkLabel(dialog, text='')
+        error.pack()
+
+        def connect():
+            network = ssid.get().encode('utf-8')
+            secret = password.get().encode('utf-8')
+            if not 1 <= len(network) <= 32 or len(secret) > 64 or b'\0' in network or b'\0' in secret:
+                error.configure(text='Check the network name and password length.')
+                return
+            self.wifi_requests.put((network, secret))
+            self.wifi_status.configure(text='Connecting controller to Wi-Fi…')
+            dialog.destroy()
+
+        ctk.CTkButton(dialog, text='Connect', command=connect).pack(pady=(4, 16))
+        ssid.focus_set()
+
+    def run_screen_shortcut(self, actions):
+        for action in actions:
+            if action == 'toggle_screen':
+                self.toggle_screen()
+            else:
+                send_media_key(action)
+                self.status(f'Button {action} pressed · media shortcut sent', good=True)
 
     def build_settings(self, tab):
         panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
@@ -320,6 +456,8 @@ class MixerApp(ctk.CTk):
 
     def connect(self, port):
         self.connection_port = port
+        self.screen_shortcut = custom_screens.ScreenShortcut()
+        self.wifi_requests = queue.SimpleQueue()
         self.stop_event.clear()
         self.set_tray_status('Connecting')
         self.worker=threading.Thread(target=self.serial_worker, args=(port,), daemon=True)
@@ -334,9 +472,15 @@ class MixerApp(ctk.CTk):
         latest_pots = queue.Queue(maxsize=1)
         finished = threading.Event()
         received_pots = threading.Event()
+        wifi_target = None
+        wifi_capable = False
+        usb_animation = False
+        compact_animation = False
+        animation_cache = False
         pot_filter = PotFilter()  # independent per connection; never filters buttons or cover data
 
         def on_line(line):
+            nonlocal wifi_target, wifi_capable, usb_animation, compact_animation, animation_cache
             if line.startswith('POT,'):
                 try:
                     values = [max(0, min(100, int(v))) for v in line.split(',')[1:]]
@@ -355,11 +499,41 @@ class MixerApp(ctk.CTk):
             elif line.startswith('BTN,'):
                 try:
                     button = int(line.split(',')[1])
-                    if button in (1, 2, 3):
+                    if button in (1, 3):
+                        self.events.put(('side_button', (button, time.monotonic())))
+                    elif button == 2:
                         send_media_key(button)
                         self.events.put(('button', button))
                 except Exception:
                     logging.exception('Media key failed')
+            elif line == 'CAP,ANM1':
+                if not wifi_capable:
+                    wifi_capable = True
+                    logging.info('Controller on %s supports Wi-Fi GIF playback', port)
+                    self.events.put(('wifi_supported', None))
+            elif line in ('CAP,ANMUSB1', 'CAP,ANMUSB2'):
+                if line == 'CAP,ANMUSB2':
+                    compact_animation = True
+                if not usb_animation:
+                    usb_animation = True
+                    logging.info('Controller on %s supports USB GIF playback', port)
+                    self.events.put(('usb_animation_ready', None))
+            elif line == 'CAP,ANMCACHE1':
+                animation_cache = True
+            elif line.startswith('WIFI,'):
+                result = None
+                if line != 'WIFI,FAILED':
+                    try:
+                        from ipaddress import IPv4Address
+                        _, host, token = line.split(',')
+                        result = (str(IPv4Address(host)), bytes.fromhex(token))
+                        if len(result[1]) != 16:
+                            return
+                    except ValueError:
+                        return
+                if result != wifi_target or result is None:
+                    wifi_target = result
+                    self.events.put(('wifi_ready', result is not None))
             elif line.startswith('ERR'):
                 self.events.put(('status', (f'ESP32: {line}', False)))
                 logging.error('ESP32: %s', line)
@@ -434,6 +608,7 @@ class MixerApp(ctk.CTk):
         volume_thread = threading.Thread(target=audio_worker, name='volume-control', daemon=True)
         try:
             async def main():
+                nonlocal wifi_target
                 with serial.Serial(port, BAUD, timeout=0.05, write_timeout=10) as esp:
                     link = SerialLink(esp, self.stop_event, on_line)
                     link.start()
@@ -452,9 +627,12 @@ class MixerApp(ctk.CTk):
                                 device = None
                         except Exception:
                             logging.exception('Could not save selected device')
-                        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager
-                        mgr = await asyncio.wait_for(GlobalSystemMediaTransportControlsSessionManager.request_async(), 5)
+                        mgr = None
                         previous = None
+                        sent_screen = None
+                        encoded_key = None
+                        encoded_animation = None
+                        animation_signature = None
                         next_refresh = 0
                         while not self.stop_event.is_set():
                             link.check()
@@ -466,14 +644,74 @@ class MixerApp(ctk.CTk):
                                 device = None
                             await asyncio.sleep(.12)
                             try:
+                                try:
+                                    credentials = self.wifi_requests.get_nowait()
+                                except queue.Empty:
+                                    credentials = None
+                                if credentials is not None and wifi_capable:
+                                    wifi_target = None
+                                    link.configure_wifi(*credentials)
+                                requested_screen = self.active_screen
+                                screen = requested_screen
+                                waiting_for_transport = (screen is not None and screen.suffix == '.gif'
+                                                         and not usb_animation and wifi_target is None
+                                                         and screen != sent_screen)
+                                if waiting_for_transport:
+                                    screen = None
+                                if screen is not None:
+                                    if screen != sent_screen and time.monotonic() >= next_refresh:
+                                        if screen.suffix == '.gif':
+                                            destination = wifi_target
+                                            if usb_animation or destination is not None:
+                                                compact = compact_animation
+                                                key = (screen, compact)
+                                                if key != encoded_key:
+                                                    encoded_animation = await asyncio.to_thread(
+                                                        encode_animation, screen, compact=compact)
+                                                    animation_signature = (len(encoded_animation), zlib.crc32(encoded_animation))
+                                                    encoded_key = key
+                                                if self.active_screen != screen:
+                                                    continue
+                                                resumed = animation_cache and usb_animation and await asyncio.to_thread(
+                                                    link.resume_animation, animation_signature)
+                                                if not resumed:
+                                                    self.events.put(('status', (f'Uploading GIF: {screen.stem}', True)))
+                                                    if usb_animation:
+                                                        await asyncio.to_thread(link.send_animation, encoded_animation, compact=compact)
+                                                    elif destination == wifi_target:
+                                                        await asyncio.to_thread(send_animation, *destination, encoded_animation)
+                                                    else:
+                                                        continue
+                                                sent_screen, previous = screen, None
+                                                logging.info('GIF %s on controller %s: %s',
+                                                             'resumed' if resumed else 'uploaded', port, screen.name)
+                                                if self.active_screen == screen:
+                                                    self.events.put(('status', (f'Connected to {port} · playing {screen.stem}', True)))
+                                            continue
+                                        image = await asyncio.to_thread(Image.open, screen)
+                                        with image:
+                                            frame = await asyncio.to_thread(encode_rgb565, image)
+                                        if self.active_screen == screen:
+                                            link.send_frame(frame)
+                                            sent_screen, previous = screen, None
+                                            self.events.put(('status', (f'Connected to {port} · showing {screen.stem}', True)))
+                                    continue
+                                if time.monotonic() < next_refresh:
+                                    continue
+                                if mgr is None:
+                                    from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager
+                                    mgr = await asyncio.wait_for(GlobalSystemMediaTransportControlsSessionManager.request_async(), 5)
                                 session = choose_session(mgr)
-                                if session is None:
+                                props = await asyncio.wait_for(session.try_get_media_properties_async(), 2) if session else None
+                                if not props or not props.title:
+                                    if sent_screen is not None:
+                                        if self.active_screen == requested_screen:
+                                            link.send_frame(bytes(240 * 240 * 2))
+                                            sent_screen = None
+                                            self.events.put(('idle', None))
                                     if previous is not None:
                                         previous = None
                                         self.events.put(('idle', None))
-                                    continue
-                                props = await asyncio.wait_for(session.try_get_media_properties_async(), 2)
-                                if not props or not props.title:
                                     continue
                                 sid = str(session.source_app_user_model_id)
                                 title = str(props.title).strip()
@@ -488,7 +726,10 @@ class MixerApp(ctk.CTk):
                                 frame = await asyncio.to_thread(encode_rgb565, image)
                                 # The cover worker is the only writer. The independent
                                 # serial reader handles POT/BTN and forwards OK/ERR.
+                                if self.active_screen != requested_screen:
+                                    continue
                                 link.send_frame(frame)
+                                sent_screen = None
                                 logging.info('COV3 frame sent: %s', title)
                                 previous = key
                                 self.events.put(('status', (f'Connected to {port} · cover sent', True)))
@@ -555,6 +796,22 @@ class MixerApp(ctk.CTk):
                     overlay_channels = channels
             elif typ=='button':
                 self.status(f'Button {data} pressed · media shortcut sent',good=True)
+            elif typ=='side_button':
+                if not self.stop_event.is_set():
+                    self.run_screen_shortcut(self.screen_shortcut.press(*data))
+            elif typ=='wifi_supported':
+                self.wifi_button.configure(state='normal')
+                if not self.usb_animation_ready:
+                    self.wifi_status.configure(text='Connect Wi-Fi or update the firmware to play GIFs over USB.')
+            elif typ=='usb_animation_ready':
+                self.usb_animation_ready = True
+                self.wifi_status.configure(text='GIFs use USB automatically.')
+                self.update_screen_status()
+            elif typ=='wifi_ready':
+                self.wifi_ready = data
+                if not self.usb_animation_ready:
+                    self.wifi_status.configure(text='Controller Wi-Fi connected' if data else 'Controller Wi-Fi unavailable')
+                self.update_screen_status()
             elif typ=='idle':
                 self.song_label.configure(text='Nothing playing'); self.artist_label.configure(text='Waiting for media')
             elif typ=='update_check':
@@ -584,11 +841,19 @@ class MixerApp(ctk.CTk):
                 self.update_available = False
             elif typ=='closed':
                 overlay_channels = None
+                self.screen_shortcut = custom_screens.ScreenShortcut()
+                self.wifi_ready = False
+                self.usb_animation_ready = False
+                self.wifi_button.configure(state='disabled')
+                self.wifi_status.configure(text='GIF playback requires updated controller firmware.')
+                self.update_screen_status()
                 self.volume_overlay.hide()
                 self.connect_btn.configure(state='normal',text='Connect')
                 self.set_tray_status('Disconnected')
         if overlay_channels is not None and self.faders_enabled and not self.stop_event.is_set():
             self.volume_overlay.show(overlay_channels)
+        if not self.stop_event.is_set():
+            self.run_screen_shortcut(self.screen_shortcut.flush(time.monotonic()))
         self.after(100,self.process_events)
 
     def start_tray(self):
