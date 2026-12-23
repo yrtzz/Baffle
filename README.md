@@ -82,7 +82,8 @@ python tools/make_manifest.py 1.0.0 --notes "Первая версия"
 
 1. В Firebase Console откройте **Authentication**, нажмите **Get started** и включите **Email/Password** в разделе **Sign-in method**.
 2. Укажите адрес Realtime Database и публичный Web API key в `app/community_config.json`. Команда `firebase deploy --only database` публикует правила доступа. Ключ сервисного аккаунта приложению не нужен.
-3. Для модерации войдите в Firebase CLI под аккаунтом оператора. `python tools/moderate_screens.py pending` показывает очередь. `python tools/moderate_screens.py review UID` сохраняет файл для просмотра. После проверки `python tools/moderate_screens.py approve UID` публикует экран, а `python tools/moderate_screens.py reject UID` удаляет заявку.
+3. Чтобы открыть вкладку **Screens → Moderation** для нужного аккаунта, задайте `moderators/UID = true` в Firebase Console под аккаунтом владельца базы. Укажите UID из раздела **Authentication → Users**. Пользователь может одобрять и отклонять заявки после входа с подтверждённой почтой.
+4. Для модерации из терминала войдите в Firebase CLI под аккаунтом оператора. `python tools/moderate_screens.py pending` показывает очередь. `python tools/moderate_screens.py review UID` сохраняет файл для просмотра. После проверки `python tools/moderate_screens.py approve UID` публикует экран, а `python tools/moderate_screens.py reject UID` удаляет заявку.
 
 ## Проверка
 

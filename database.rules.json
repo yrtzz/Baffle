@@ -2,18 +2,41 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "moderators": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid && auth.token.email_verified == true"
+      }
+    },
     "catalog": {
-      ".read": "query.orderByKey && query.limitToLast != null && query.limitToLast <= 26"
+      ".read": "query.orderByKey && query.limitToLast != null && query.limitToLast <= 26",
+      "$screen": {
+        ".write": "auth != null && auth.token.email_verified == true && root.child('moderators').child(auth.uid).val() == true && !data.exists() && newData.exists()",
+        ".validate": "newData.hasChildren(['title', 'format', 'preview'])",
+        "title": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 80" },
+        "format": { ".validate": "newData.val() == 'gif' || newData.val() == 'png'" },
+        "preview": { ".validate": "newData.isString() && newData.val().length <= 65000" },
+        "$other": { ".validate": false }
+      }
     },
     "files": {
       "$screen": {
-        ".read": "root.child('catalog').child($screen).exists()"
+        ".read": "root.child('catalog').child($screen).exists()",
+        ".write": "auth != null && auth.token.email_verified == true && root.child('moderators').child(auth.uid).val() == true && !data.exists() && newData.exists()",
+        ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 6990508"
+      }
+    },
+    "animated_previews": {
+      "$screen": {
+        ".read": "root.child('catalog').child($screen).exists()",
+        ".write": "auth != null && auth.token.email_verified == true && root.child('moderators').child(auth.uid).val() == true && !data.exists() && newData.exists()",
+        ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 400000"
       }
     },
     "submissions": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('moderators').child(auth.uid).val() == true",
       "$uid": {
         ".read": "auth != null && auth.uid == $uid && auth.token.email_verified == true",
-        ".write": "auth != null && auth.uid == $uid && auth.token.email_verified == true && !data.exists() && newData.exists()",
+        ".write": "auth != null && auth.token.email_verified == true && ((auth.uid == $uid && !data.exists() && newData.exists()) || (root.child('moderators').child(auth.uid).val() == true && data.exists() && !newData.exists()))",
         ".validate": "newData.hasChildren(['title', 'format', 'data'])",
         "title": {
           ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 80"

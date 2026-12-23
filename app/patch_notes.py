@@ -6,6 +6,11 @@ from urllib.request import Request, urlopen
 
 # Bundled history is available before the first request and when offline.
 PATCH_NOTES = (
+    ('1.0.7', (
+        'Review, approve, and reject submissions from the moderator-only Screens tab.',
+        'Hover over a GIF to preview its animation in My Screens and Community.',
+        'Choose whether closing the window minimizes Baffle to the tray or exits.',
+    )),
     ('1.0.6', (
         'Screens has a local gallery with batch import, rename, and delete.',
         'Download community screens without an account. Sign in with a verified email to submit a screen for review.',

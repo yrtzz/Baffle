@@ -31,6 +31,8 @@ import desktop_settings
 import custom_screens
 from animation_link import MAX_GIF_BYTES, encode_animation
 from community import CommunityClient, CommunityError
+from hover_preview import HoverPreview
+from screen_previews import load_frames
 
 BAUD = 921600
 logging.basicConfig(filename=str(DATA/'mixer_debug.log'), level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', encoding='utf-8')
@@ -56,6 +58,7 @@ class MixerApp(ctk.CTk):
         self.configure(fg_color='#101217')
         self.assignments = loadConfig()
         self.faders_enabled = self.assignments.pop('faders_enabled')
+        self.minimize_to_tray = self.assignments.pop('minimize_to_tray')
         self.update_busy = False
         self.update_available = False
         self.notes_loading = False
@@ -83,6 +86,11 @@ class MixerApp(ctk.CTk):
         self.community_busy = False
         self.community_screens = []
         self.community_downloads = set()
+        self.hover_preview = HoverPreview(self, self.community_work)
+        self.moderation_tab = None
+        self.moderation_loading = False
+        self.moderation_uid = None
+        self.moderation_submission = None
         self.build_ui()
         self.refresh_ports()
         self.refresh_apps()
@@ -191,8 +199,11 @@ class MixerApp(ctk.CTk):
         self.community_more = ctk.CTkButton(tab, text='Load more', command=lambda: self.load_community(more=True))
 
     def on_screen_tab_changed(self):
+        self.hover_preview.stop()
         if self.screen_tabs.get() == 'Community' and not self.community_loaded:
             self.load_community()
+        elif self.screen_tabs.get() == 'Moderation':
+            self.load_moderation()
 
     def community_work(self, action, done, failed):
         def worker():
@@ -233,6 +244,7 @@ class MixerApp(ctk.CTk):
         self.community_work(lambda: self.community.list_screens(before), done, failed)
 
     def render_community(self):
+        self.hover_preview.stop()
         for widget in self.community_grid.winfo_children():
             widget.destroy()
         for index, screen in enumerate(self.community_screens):
@@ -247,6 +259,9 @@ class MixerApp(ctk.CTk):
                                  command=lambda choice=screen: self.download_screen(choice))
             row, column = divmod(index, 4)
             card.grid(row=row, column=column, sticky='ew', padx=5, pady=5)
+            if screen.format == 'gif' and preview is not None:
+                self.hover_preview.bind(card, preview, ('community', screen.id),
+                                        lambda choice=screen: self.community.preview_frames(choice))
 
     def download_screen(self, screen):
         if screen.id in self.community_downloads:
@@ -268,6 +283,7 @@ class MixerApp(ctk.CTk):
     def community_account_action(self):
         if self.community_session is not None:
             self.community_session = None
+            self.remove_moderation()
             self.community_account.configure(text='Sign in')
             self.community_publish.configure(state='disabled')
             self.community_status.configure(text='Signed out. Downloads are still available.')
@@ -313,6 +329,8 @@ class MixerApp(ctk.CTk):
                     if not dialog.winfo_exists():
                         return
                     self.community_session = session
+                    if session.moderator:
+                        self.build_moderation(self.screen_tabs.add('Moderation'))
                     self.community_account.configure(text='Sign out')
                     self.community_publish.configure(state='normal')
                     self.community_status.configure(text=f'Signed in as {session.email}.')
@@ -354,6 +372,128 @@ class MixerApp(ctk.CTk):
         self.community_work(lambda: self.community.submit(session, choice, title),
                             lambda _: finish('Submitted. The screen will appear in Community after approval.'), finish)
 
+    def build_moderation(self, tab):
+        self.moderation_tab = tab
+        toolbar = ctk.CTkFrame(tab, fg_color='transparent')
+        toolbar.pack(fill='x', padx=10, pady=(8, 4))
+        ctk.CTkButton(toolbar, text='Refresh', width=75, command=self.load_moderation).pack(side='left')
+        self.moderation_status = ctk.CTkLabel(toolbar, text='Pending submissions', text_color='#adbad0')
+        self.moderation_status.pack(side='left', padx=12)
+        body = ctk.CTkFrame(tab, fg_color='transparent')
+        body.pack(fill='both', expand=True, padx=10, pady=(0, 6))
+        self.moderation_list = ctk.CTkScrollableFrame(body, fg_color='#1a1e27')
+        self.moderation_list.pack(side='left', fill='both', expand=True, padx=(0, 8))
+        details = ctk.CTkFrame(body, fg_color='#1a1e27', width=265)
+        details.pack(side='right', fill='both')
+        details.pack_propagate(False)
+        self.moderation_preview = ctk.CTkButton(details, text='Select a submission', width=190, height=200,
+                                                fg_color='transparent', hover=False, compound='top')
+        self.moderation_preview.pack(padx=12, pady=(10, 4))
+        actions = ctk.CTkFrame(details, fg_color='transparent')
+        actions.pack(pady=8)
+        self.moderation_approve = ctk.CTkButton(actions, text='Approve', width=88, state='disabled',
+                                                command=lambda: self.decide_submission(True))
+        self.moderation_approve.pack(side='left', padx=4)
+        self.moderation_reject = ctk.CTkButton(actions, text='Reject', width=88, state='disabled',
+                                               fg_color='#30394b', command=lambda: self.decide_submission(False))
+        self.moderation_reject.pack(side='left', padx=4)
+
+    def remove_moderation(self):
+        if self.moderation_tab is None:
+            return
+        self.hover_preview.stop()
+        self.hover_preview.cache.clear()
+        self.screen_tabs.delete('Moderation')
+        self.moderation_tab = None
+        self.moderation_loading = False
+        self.moderation_uid = self.moderation_submission = None
+
+    def load_moderation(self):
+        session = self.community_session
+        if self.moderation_loading or session is None or not session.moderator:
+            return
+        self.moderation_loading = True
+        self.moderation_status.configure(text='Loading pending submissions…')
+
+        def done(entries):
+            if self.community_session is not session:
+                return
+            self.moderation_loading = False
+            self.moderation_status.configure(text=f'Pending submissions: {len(entries)}' if entries else 'No pending submissions.')
+            for widget in self.moderation_list.winfo_children():
+                widget.destroy()
+            for uid, title in entries:
+                ctk.CTkButton(self.moderation_list, text=title, anchor='w', fg_color='#242a36',
+                              command=lambda key=uid: self.review_submission(key)).pack(fill='x', padx=4, pady=4)
+
+        def failed(message):
+            if self.community_session is session:
+                self.moderation_loading = False
+                self.moderation_status.configure(text=message)
+
+        self.community_work(lambda: self.community.pending(session), done, failed)
+
+    def review_submission(self, uid):
+        session = self.community_session
+        if session is None or not session.moderator:
+            return
+        self.hover_preview.stop()
+        self.hover_preview.unbind_preview(self.moderation_preview)
+        self.moderation_uid, self.moderation_submission = uid, None
+        self.moderation_preview.configure(text='Loading preview…', image=None)
+        self.moderation_approve.configure(state='disabled')
+        self.moderation_reject.configure(state='normal')
+
+        def work():
+            item = self.community.review(session, uid)
+            return item, load_frames(item.data)
+
+        def done(result):
+            if self.community_session is not session or self.moderation_uid != uid:
+                return
+            item, frames = result
+            self.moderation_submission = item
+            poster = ctk.CTkImage(frames[0][0], size=(156, 156))
+            self.moderation_preview.configure(text=item.title[:24], image=poster)
+            if item.format == 'gif':
+                self.hover_preview.bind(self.moderation_preview, poster, ('submission', uid, id(item)), lambda: frames)
+            self.moderation_approve.configure(state='normal')
+
+        def failed(message):
+            if self.community_session is session and self.moderation_uid == uid:
+                self.moderation_preview.configure(text='Preview unavailable')
+                self.moderation_status.configure(text=message)
+
+        self.community_work(work, done, failed)
+
+    def decide_submission(self, approve):
+        session, uid, item = self.community_session, self.moderation_uid, self.moderation_submission
+        if session is None or uid is None or (approve and item is None):
+            return
+        if not approve and not messagebox.askyesno('Reject screen', 'Reject this submission?', parent=self):
+            return
+        self.moderation_uid = self.moderation_submission = None
+        self.moderation_reject.configure(state='disabled')
+        self.moderation_approve.configure(state='disabled')
+        self.moderation_status.configure(text='Saving decision…')
+
+        def done(_):
+            if self.community_session is not session:
+                return
+            self.hover_preview.stop()
+            self.hover_preview.unbind_preview(self.moderation_preview)
+            self.moderation_preview.configure(text='Published' if approve else 'Rejected', image=None)
+            if approve:
+                self.community_loaded = False
+            self.load_moderation()
+
+        def failed(message):
+            if self.community_session is session:
+                self.moderation_status.configure(text=message)
+                self.moderation_preview.configure(text='Select a submission to retry.', image=None)
+
+        self.community_work(lambda: self.community.moderate(session, uid, item if approve else None), done, failed)
+
     def build_screens(self, tab):
         panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
         panel.pack(fill='both', expand=True, pady=4)
@@ -379,6 +519,7 @@ class MixerApp(ctk.CTk):
         self.refresh_screens()
 
     def refresh_screens(self):
+        self.hover_preview.stop()
         paths = custom_screens.library_paths()
         if self.screen_choice not in paths:
             self.screen_choice = paths[0] if paths else None
@@ -402,6 +543,9 @@ class MixerApp(ctk.CTk):
                 hover_color='#30394b', command=lambda choice=path: self.apply_screen_choice(choice, True))
             row, column = divmod(index, 4)
             card.grid(row=row, column=column, sticky='ew', padx=5, pady=5)
+            if path.suffix == '.gif' and preview is not None:
+                self.hover_preview.bind(card, preview, ('local', path),
+                                        lambda choice=path: load_frames(choice))
             self.screen_cards[path] = card
         self.update_screen_status()
 
@@ -518,9 +662,26 @@ class MixerApp(ctk.CTk):
         self.fader_switch = ctk.CTkSwitch(
             panel, text='Enable physical volume controls',
             command=self.on_fader_toggle, onvalue=True, offvalue=False)
-        self.fader_switch.pack(anchor='w', padx=24, pady=(12, 22))
+        self.fader_switch.pack(anchor='w', padx=24, pady=(12, 6))
         if self.faders_enabled:
             self.fader_switch.select()
+        self.tray_switch = ctk.CTkSwitch(panel, text='Minimize to tray on close', command=self.toggle_tray_setting)
+        self.tray_switch.pack(anchor='w', padx=24, pady=(12, 22))
+        if self.minimize_to_tray:
+            self.tray_switch.select()
+
+    def toggle_tray_setting(self):
+        enabled = bool(self.tray_switch.get())
+        try:
+            saveConfig(self.assignments, self.faders_enabled, enabled)
+        except OSError as exc:
+            if self.minimize_to_tray:
+                self.tray_switch.select()
+            else:
+                self.tray_switch.deselect()
+            self.status(f'Could not save settings: {exc}')
+            return
+        self.minimize_to_tray = enabled
 
     def render_patch_notes(self, notes):
         for widget in self.notes_history.winfo_children():
@@ -533,6 +694,7 @@ class MixerApp(ctk.CTk):
                              text_color='#adbad0').pack(anchor='w', padx=16, pady=(0, 4))
 
     def on_tab_changed(self):
+        self.hover_preview.stop()
         if self.tabs.get() == 'Screens':
             self.on_screen_tab_changed()
         if self.tabs.get() != 'Patch Notes' or self.notes_loading or self.notes_loaded:
@@ -614,7 +776,7 @@ class MixerApp(ctk.CTk):
     def on_fader_toggle(self):
         enabled = bool(self.fader_switch.get())
         try:
-            saveConfig(self.assignments, enabled)
+            saveConfig(self.assignments, enabled, self.minimize_to_tray)
         except OSError as exc:
             if self.faders_enabled:
                 self.fader_switch.select()
@@ -633,7 +795,7 @@ class MixerApp(ctk.CTk):
     def save_settings(self):
         assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
         try:
-            saveConfig(assignments, self.faders_enabled)
+            saveConfig(assignments, self.faders_enabled, self.minimize_to_tray)
         except OSError as exc:
             self.status(f'Could not save mappings: {exc}')
             return
@@ -1066,13 +1228,15 @@ class MixerApp(ctk.CTk):
             self.tray.title = f'AudioMeter · {status}'
 
     def hide_to_tray(self):
-        if self.tray is not None and self.tray_thread.is_alive() and self.tray.visible:
+        self.hover_preview.stop()
+        if self.minimize_to_tray and self.tray is not None and self.tray_thread.is_alive() and self.tray.visible:
             self.withdraw()
         else:
             self.close()
 
     def close(self):
         self.stop_event.set()
+        self.hover_preview.stop()
         self.volume_overlay.close()
         if self.tray is not None:
             self.tray.stop()

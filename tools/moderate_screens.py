@@ -1,23 +1,15 @@
 """Moderate screen submissions with the operator's Firebase CLI login."""
 import argparse
-import base64
-import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import time
-from uuid import uuid4
-
-from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
-from community import VALID_ID, decode_file
-from custom_screens import circular_preview
-from animation_link import encode_animation
+from community import Submission, VALID_ID, decode_file, publication
 
 
 def firebase(*arguments):
@@ -58,21 +50,9 @@ def update(values):
 
 def publish(uid):
     title, fmt, data = read_submission(uid)
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / f'screen.{fmt}'
-        path.write_bytes(data)
-        if fmt == 'gif':
-            encode_animation(path, compact=True)
-        preview = circular_preview(path).resize((96, 96), Image.Resampling.LANCZOS)
-        buffer = io.BytesIO()
-        preview.save(buffer, format='PNG', optimize=True)
-    screen_id = f'{time.time_ns() // 1_000_000}-{uuid4().hex[:10]}'
-    encode = base64.b64encode
-    update({
-        f'catalog/{screen_id}': {'title': title, 'format': fmt, 'preview': encode(buffer.getvalue()).decode()},
-        f'files/{screen_id}': encode(data).decode(),
-        f'submissions/{uid}': None,
-    })
+    changes = publication(Submission(uid, title, fmt, data))
+    screen_id = next(key.split('/')[1] for key in changes if key.startswith('catalog/'))
+    update(changes)
     print(f'Published {screen_id}')
     return screen_id
 

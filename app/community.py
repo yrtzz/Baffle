@@ -1,5 +1,6 @@
 """Firebase client for the moderated screen library."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
 import json
@@ -10,11 +11,13 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from PIL import Image
 
 from animation_link import MAX_GIF_BYTES
 from custom_screens import import_picture
+from screen_previews import animated_thumbnail, load_frames
 
 MAX_ENCODED = 4 * ((MAX_GIF_BYTES + 2) // 3)
 CONFIG_PATH = Path(__file__).with_name('community_config.json')
@@ -85,6 +88,15 @@ class Session:
     email: str
     token: str
     expires_at: float
+    moderator: bool = False
+
+
+@dataclass(frozen=True)
+class Submission:
+    uid: str
+    title: str
+    format: str
+    data: bytes
 
 
 class CommunityClient:
@@ -130,8 +142,9 @@ class CommunityClient:
         if not profile.get('emailVerified'):
             self._auth('sendOobCode', {'requestType': 'VERIFY_EMAIL', 'idToken': payload['idToken']})
             raise CommunityError('Check your inbox to verify your email, then sign in again.')
-        return Session(payload['localId'], profile['email'], payload['idToken'],
-                       time.monotonic() + int(payload['expiresIn']))
+        uid, token = payload['localId'], payload['idToken']
+        moderator = self._database(f'moderators/{uid}', token=token) is True
+        return Session(uid, profile['email'], token, time.monotonic() + int(payload['expiresIn']), moderator)
 
     def reset_password(self, email):
         self._auth('sendOobCode', {'requestType': 'PASSWORD_RESET', 'email': email})
@@ -163,6 +176,51 @@ class CommunityClient:
             path.write_bytes(bits)
             return import_picture(path)
 
+    def preview_frames(self, screen):
+        if not VALID_ID.fullmatch(screen.id) or screen.format != 'gif':
+            return []
+        preview = self._database(f'animated_previews/{screen.id}')
+        if isinstance(preview, str) and len(preview) <= 400000:
+            return load_frames(base64.b64decode(preview, validate=True))
+        return load_frames(decode_file(self._database(f'files/{screen.id}'), 'gif'))
+
+    def _moderation_token(self, session):
+        if not session.moderator or session.expires_at <= time.monotonic():
+            raise CommunityError('Sign in with a moderator account.')
+        return session.token
+
+    def pending(self, session):
+        token = self._moderation_token(session)
+        entries = self._database('submissions', token=token, query={'shallow': 'true'}) or {}
+        uids = [uid for uid in entries if VALID_ID.fullmatch(uid)]
+
+        def title(uid):
+            return self._database(f'submissions/{uid}/title', token=token)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return [(uid, name) for uid, name in zip(uids, pool.map(title, uids)) if isinstance(name, str)]
+
+    def review(self, session, uid):
+        token = self._moderation_token(session)
+        if not VALID_ID.fullmatch(uid):
+            raise CommunityError('Invalid submission.')
+        record = self._database(f'submissions/{uid}', token=token)
+        if not isinstance(record, dict):
+            raise CommunityError('This submission is no longer pending.')
+        title, fmt = record.get('title'), record.get('format')
+        if not isinstance(title, str) or not 1 <= len(title) <= 80:
+            raise CommunityError('Invalid screen title.')
+        return Submission(uid, title, fmt, decode_file(record.get('data'), fmt))
+
+    def moderate(self, session, uid, approved=None):
+        token = self._moderation_token(session)
+        if not VALID_ID.fullmatch(uid) or (approved is not None and approved.uid != uid):
+            raise CommunityError('Invalid submission.')
+        if approved is not None and self.review(session, uid) != approved:
+            raise CommunityError('The submission changed. Review it again.')
+        changes = publication(approved) if approved is not None else {f'submissions/{uid}': None}
+        self._database('', method='PATCH', data=changes, token=token, query={'print': 'silent'})
+
     def submit(self, session, path, title):
         if session.expires_at <= time.monotonic():
             raise CommunityError('Sign in again to publish a screen.')
@@ -184,7 +242,7 @@ class CommunityClient:
 
 
 def decode_file(encoded, fmt):
-    if fmt not in FILE_FORMATS or not isinstance(encoded, str) or len(encoded) > MAX_ENCODED:
+    if not isinstance(fmt, str) or fmt not in FILE_FORMATS or not isinstance(encoded, str) or len(encoded) > MAX_ENCODED:
         raise CommunityError('Invalid screen file.')
     try:
         contents = base64.b64decode(encoded, validate=True)
@@ -197,3 +255,21 @@ def decode_file(encoded, fmt):
         return contents
     except (OSError, ValueError, EOFError, Image.DecompressionBombError):
         raise CommunityError('Invalid screen file.') from None
+
+
+def publication(submission):
+    frames = load_frames(submission.data)
+    poster = io.BytesIO()
+    frames[0][0].save(poster, format='PNG', optimize=True)
+    screen_id = f'{time.time_ns() // 1_000_000}-{uuid4().hex[:10]}'
+    encode = lambda data: base64.b64encode(data).decode('ascii')
+    changes = {
+        f'catalog/{screen_id}': {'title': submission.title, 'format': submission.format,
+                                 'preview': encode(poster.getvalue())},
+        f'files/{screen_id}': encode(submission.data),
+        f'submissions/{submission.uid}': None,
+    }
+    preview = encode(animated_thumbnail(frames))
+    if preview and len(preview) <= 400000:
+        changes[f'animated_previews/{screen_id}'] = preview
+    return changes

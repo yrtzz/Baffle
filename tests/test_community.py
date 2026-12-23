@@ -62,3 +62,29 @@ class CommunityTests(unittest.TestCase):
     def test_download_rejects_mismatched_file_type(self):
         with self.assertRaises(community.CommunityError):
             community.decode_file(image_data('JPEG'), 'png')
+
+    def test_only_moderator_can_read_or_take_action_from_client(self):
+        client = community.CommunityClient()
+        until = time.monotonic() + 60
+        user = community.Session('member', 'a@example.com', 'ticket', until)
+        owner = community.Session('owner', 'b@example.com', 'admin-ticket', until, True)
+        with patch.object(client, '_database') as database:
+            with self.assertRaisesRegex(community.CommunityError, 'moderator'):
+                client.pending(user)
+            with self.assertRaisesRegex(community.CommunityError, 'moderator'):
+                client.moderate(user, 'member')
+            database.assert_not_called()
+            client.moderate(owner, 'member')
+            self.assertEqual(database.call_args.kwargs['data'], {'submissions/member': None})
+            self.assertEqual(database.call_args.kwargs['token'], 'admin-ticket')
+
+    def test_gif_publication_includes_small_animated_preview(self):
+        source = io.BytesIO()
+        first = Image.new('RGB', (48, 48), 'blue')
+        second = Image.new('RGB', (48, 48), 'red')
+        first.save(source, format='GIF', save_all=True, append_images=[second], duration=100)
+        changes = community.publication(community.Submission('owner', 'Gif', 'gif', source.getvalue()))
+        self.assertIsNone(changes['submissions/owner'])
+        preview = next(value for key, value in changes.items() if key.startswith('animated_previews/'))
+        with Image.open(io.BytesIO(base64.b64decode(preview))) as image:
+            self.assertEqual((image.size, image.n_frames), ((96, 96), 2))
