@@ -6,6 +6,11 @@ from urllib.request import Request, urlopen
 
 # Bundled history is available before the first request and when offline.
 PATCH_NOTES = (
+    ('1.0.6', (
+        'Screens has a local gallery with batch import, rename, and delete.',
+        'Download community screens without an account. Sign in with a verified email to submit a screen for review.',
+        'The desktop app sends GIFs over USB.',
+    )),
     ('1.0.5', (
         'My Screens imports local pictures and GIFs with a circular preview.',
         'Press Previous and Next together to switch between your screen and album art.',

@@ -1,13 +1,10 @@
 """Prepare bounded RGB565 animation loops for the controller."""
-import socket
 import struct
-import zlib
 
 from PIL import Image, ImageOps, ImageSequence
 
 from media import encode_rgb565
 
-PORT = 40404
 MAX_FRAMES = 24
 COMPACT_FRAMES = 96
 MIN_FRAME_MS = 50
@@ -52,12 +49,3 @@ def encode_animation(path, *, compact=False):
             entries.append((sum(durations[start:end]), encode_rgb565(canvas, size)))
     timing = struct.pack(f'<{len(entries)}H', *(duration for duration, _ in entries))
     return struct.pack('<H', len(entries)) + timing + b''.join(pixels for _, pixels in entries)
-
-
-def send_animation(host, token, data):
-    with socket.create_connection((host, PORT), timeout=10) as connection:
-        connection.sendall(b'ANM1' + token + struct.pack('<II', len(data), zlib.crc32(data)))
-        connection.sendall(data)
-        with connection.makefile('rb') as stream:
-            if stream.readline(64).strip() != b'OK':
-                raise OSError('The controller did not accept the animation.')

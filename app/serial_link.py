@@ -85,16 +85,6 @@ class SerialLink:
 
         self._send(write_animation)
 
-    def configure_wifi(self, ssid, password):
-        packet = b'WIF1' + bytes((len(ssid), len(password))) + ssid + password
-
-        def send_settings():
-            if self.esp.write(packet) != len(packet):
-                raise LinkLost('Incomplete Wi-Fi configuration')
-            self.esp.flush()
-
-        self._send(send_settings)
-
     def resume_animation(self, signature):
         request = b'GON1' + struct.pack('<II', *signature)
 

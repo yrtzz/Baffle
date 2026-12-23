@@ -1,7 +1,9 @@
 """Import local artwork and recognize the controller's Previous + Next shortcut."""
 import json
 from pathlib import Path
+import re
 import shutil
+from threading import Lock
 
 from PIL import Image, ImageDraw, ImageOps
 
@@ -11,6 +13,7 @@ from paths import DATA
 LIBRARY = DATA / 'screens'
 SETTINGS = DATA / 'screen_settings.json'
 CHORD_WINDOW = 0.16
+_import_lock = Lock()
 PICTURE_TYPES = (
     ('PNG', '*.png *.apng'),
     ('JPEG', '*.jpg *.jpeg *.jpe *.jfif'),
@@ -43,8 +46,52 @@ def load_selection():
 
 def save_selection(choice, active):
     tmp = SETTINGS.with_suffix('.tmp')
-    tmp.write_text(json.dumps({'selected': choice.name, 'active': active}), encoding='utf-8')
+    tmp.write_text(json.dumps({'selected': choice.name if choice else None, 'active': active}), encoding='utf-8')
     tmp.replace(SETTINGS)
+
+
+def rename_picture(path, title):
+    title = title.strip()
+    if title.casefold().endswith(path.suffix.casefold()):
+        title = title[:-len(path.suffix)].rstrip()
+    device = title.partition('.')[0].rstrip()
+    if (not title or len(title) > 90 or title.endswith('.') or
+            re.search(r'[<>:"/\\|?*\x00-\x1f]', title) or
+            re.fullmatch(r'CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]', device, re.IGNORECASE)):
+        raise ValueError('Choose a valid file name of up to 90 characters.')
+    with _import_lock:
+        paths = library_paths()
+        if path not in paths:
+            raise FileNotFoundError('This screen is no longer in the library.')
+        target = path.with_name(title + path.suffix)
+        if target.name == path.name:
+            return path
+        if any(other != path and other.stem.casefold() == title.casefold() for other in paths):
+            raise ValueError('A screen already uses this name.')
+        choice, active = load_selection()
+        path.rename(target)
+        if choice == path:
+            try:
+                save_selection(target, active)
+            except OSError:
+                target.rename(path)
+                raise
+        return target
+
+
+def delete_picture(path):
+    with _import_lock:
+        if path not in library_paths():
+            raise FileNotFoundError('This screen is no longer in the library.')
+        choice, active = load_selection()
+        if choice == path:
+            save_selection(None, False)
+        try:
+            path.unlink()
+        except OSError:
+            if choice == path:
+                save_selection(path, active)
+            raise
 
 
 def import_picture(source):
@@ -62,21 +109,22 @@ def import_picture(source):
                               method=Image.Resampling.LANCZOS)
     picture = Image.new('RGBA', square.size, 'black')
     picture.alpha_composite(square)
-    LIBRARY.mkdir(exist_ok=True)
     stem = source.stem[:90]
     suffix = '.gif' if keep_animation else '.png'
-    existing = {path.stem.casefold() for path in library_paths()}
-    destination = LIBRARY / f'{stem}{suffix}'
-    number = 2
-    while destination.stem.casefold() in existing:
-        destination = LIBRARY / f'{stem} ({number}){suffix}'
-        number += 1
-    tmp = destination.with_suffix('.tmp')
-    if keep_animation:
-        shutil.copyfile(source, tmp)
-    else:
-        picture.convert('RGB').save(tmp, format='PNG')
-    tmp.replace(destination)
+    with _import_lock:
+        LIBRARY.mkdir(exist_ok=True)
+        existing = {path.stem.casefold() for path in library_paths()}
+        destination = LIBRARY / f'{stem}{suffix}'
+        number = 2
+        while destination.stem.casefold() in existing:
+            destination = LIBRARY / f'{stem} ({number}){suffix}'
+            number += 1
+        tmp = destination.with_suffix('.tmp')
+        if keep_animation:
+            shutil.copyfile(source, tmp)
+        else:
+            picture.convert('RGB').save(tmp, format='PNG')
+        tmp.replace(destination)
     return destination
 
 

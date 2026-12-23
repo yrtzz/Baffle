@@ -74,6 +74,16 @@ python tools/make_manifest.py 1.0.0 --notes "Первая версия"
 
 Для ручного отката: закройте приложение и установщик, проверьте существование предыдущей папки, скопируйте содержимое previous.txt в current.txt, затем откройте ярлык. Автоматической очистки старых версий пока нет.
 
+## Каталог экранов
+
+В **Screens → My Screens** импортируются локальные файлы и скачанные экраны. В **Community** гости видят опубликованные работы и могут скачивать их без входа. При публикации требуется аккаунт с подтверждённой почтой. Каждый аккаунт может отправить одну работу на рассмотрение за раз.
+
+Настройка сервиса для владельца проекта:
+
+1. В Firebase Console откройте **Authentication**, нажмите **Get started** и включите **Email/Password** в разделе **Sign-in method**.
+2. Укажите адрес Realtime Database и публичный Web API key в `app/community_config.json`. Команда `firebase deploy --only database` публикует правила доступа. Ключ сервисного аккаунта приложению не нужен.
+3. Для модерации войдите в Firebase CLI под аккаунтом оператора. `python tools/moderate_screens.py pending` показывает очередь. `python tools/moderate_screens.py review UID` сохраняет файл для просмотра. После проверки `python tools/moderate_screens.py approve UID` публикует экран, а `python tools/moderate_screens.py reject UID` удаляет заявку.
+
 ## Проверка
 
 Запуск тестов: `python -m unittest discover -s tests -v` из корня. В Linux проверены 8 тестов и синтаксис Python. Windows EXE, Windows Forms, служба звука, winrt/PyInstaller и полный процесс установки требуют первой сборки и прогона на Windows; C# self-test автоматически запускается на Windows-runner. Нет активных Firebase/GitHub-ресурсов, пока не пройдена настройка. Проверить первой установкой 1.0.0, затем выпустить 1.0.1, проверить отмену, перезапуск, настройки, COV3 и офлайн-запуск. Не прошивать ESP32 заново.

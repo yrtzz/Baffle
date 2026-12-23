@@ -2,7 +2,6 @@ import sys
 import struct
 import tempfile
 import unittest
-import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,7 +9,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 import custom_screens
-from animation_link import MAX_GIF_BYTES, encode_animation, send_animation
+from animation_link import MAX_GIF_BYTES, encode_animation
 
 
 class CustomScreensTests(unittest.TestCase):
@@ -83,6 +82,30 @@ class CustomScreensTests(unittest.TestCase):
                 with Image.open(custom_screens.import_picture(apng)) as picture:
                     self.assertEqual(picture.getpixel((120, 120)), (255, 0, 0))
 
+    def test_rename_and_delete_selected_screen_update_saved_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            source = folder / 'Original.png'
+            Image.new('RGB', (64, 64), 'red').save(source)
+            with (patch.object(custom_screens, 'LIBRARY', folder / 'screens'),
+                  patch.object(custom_screens, 'SETTINGS', folder / 'selection.json')):
+                selected = custom_screens.import_picture(source)
+                other = custom_screens.import_picture(source)
+                custom_screens.save_selection(selected, True)
+                for name in ('../bad', 'NUL', other.stem.upper()):
+                    with self.assertRaises(ValueError):
+                        custom_screens.rename_picture(selected, name)
+                renamed = custom_screens.rename_picture(selected, 'Renamed.png')
+                self.assertEqual(renamed.name, 'Renamed.png')
+                self.assertFalse(selected.exists())
+                self.assertEqual(custom_screens.load_selection(), (renamed, True))
+                renamed = custom_screens.rename_picture(renamed, 'renamed')
+                self.assertEqual(renamed.name, 'renamed.png')
+                custom_screens.delete_picture(renamed)
+                self.assertEqual(custom_screens.load_selection(), (None, False))
+                self.assertTrue(source.exists())
+                self.assertEqual(custom_screens.library_paths(), [other])
+
     def test_compact_animation_preserves_short_frames_without_growing_upload(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / 'fast.gif'
@@ -94,21 +117,6 @@ class CustomScreensTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from('<H', compact)[0], 80)
             self.assertEqual(sum(struct.unpack_from('<80H', compact, 2)), 5600)
             self.assertLess(len(compact), len(regular))
-
-    def test_wifi_upload_sends_header_and_checks_acknowledgement(self):
-        token = b'a' * 16
-        data = b'animation'
-        with patch('animation_link.socket.create_connection') as connect:
-            transport = connect.return_value.__enter__.return_value
-            response = transport.makefile.return_value.__enter__.return_value
-            response.readline.return_value = b'OK\n'
-            send_animation('192.168.1.10', token, data)
-            self.assertEqual(transport.sendall.call_args_list[0].args,
-                             (b'ANM1' + token + struct.pack('<II', len(data), zlib.crc32(data)),))
-            self.assertEqual(transport.sendall.call_args_list[1].args, (data,))
-            response.readline.return_value = b'ERR\n'
-            with self.assertRaises(OSError):
-                send_animation('192.168.1.10', token, data)
 
     def test_oversize_gif_rejected_on_import_and_if_already_saved(self):
         with tempfile.TemporaryDirectory() as temp:

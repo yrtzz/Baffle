@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix="audiometer-build-") as tmp:
            "--collect-submodules", "pycaw",
            "--hidden-import", "pystray._win32",
            "--add-data", str(app/"crop_template.json")+";.",
+           "--add-data", str(app/"community_config.json")+";.",
            "--add-data", str(app/"overlay_icons")+";overlay_icons", str(app/"gui.py")]
     subprocess.run(cmd, cwd=app, check=True)
     appdist = stage/"dist"/"AudioMeter"

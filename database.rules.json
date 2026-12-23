@@ -1,0 +1,33 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "catalog": {
+      ".read": "query.orderByKey && query.limitToLast != null && query.limitToLast <= 26"
+    },
+    "files": {
+      "$screen": {
+        ".read": "root.child('catalog').child($screen).exists()"
+      }
+    },
+    "submissions": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid && auth.token.email_verified == true",
+        ".write": "auth != null && auth.uid == $uid && auth.token.email_verified == true && !data.exists() && newData.exists()",
+        ".validate": "newData.hasChildren(['title', 'format', 'data'])",
+        "title": {
+          ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 80"
+        },
+        "format": {
+          ".validate": "newData.val() == 'png' || newData.val() == 'gif'"
+        },
+        "data": {
+          ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 6990508"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}
