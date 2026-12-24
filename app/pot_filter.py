@@ -2,8 +2,8 @@
 from dataclasses import dataclass
 from time import monotonic
 
-MOVE_THRESHOLD = 3
-REST_THRESHOLD = 6
+MOVE_THRESHOLD = 2
+REST_THRESHOLD = 3
 ENDPOINT_THRESHOLD = 4
 MOTION_TIMEOUT = 0.35
 
@@ -33,6 +33,10 @@ class _Channel:
         tracking = direction == self.direction and now - self.last_move <= MOTION_TIMEOUT
         threshold = MOVE_THRESHOLD if tracking else REST_THRESHOLD
         at_endpoint = confirmed in (0, 100)
+
+        # Hold the physical stop against small fluctuations in its ADC reading.
+        if self.value in (0, 100) and abs(delta) < ENDPOINT_THRESHOLD:
+            return self.value
 
         if abs(delta) >= threshold or (at_endpoint and (tracking or abs(delta) >= ENDPOINT_THRESHOLD)):
             self.value = confirmed

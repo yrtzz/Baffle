@@ -1,5 +1,6 @@
 """Audio Mixer: full-duplex COV3 streaming and independent physical controls."""
 import asyncio
+from dataclasses import dataclass
 import io
 import queue
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageDraw, ImageOps
 import serial
 from serial.tools import list_ports
 
@@ -30,14 +31,39 @@ import cloud_update
 import desktop_settings
 import custom_screens
 from animation_link import MAX_GIF_BYTES, encode_animation
-from community import CommunityClient, CommunityError
+import session_store
+from community import CommunityClient, CommunityError, SessionExpired
 from hover_preview import HoverPreview
 from screen_previews import load_frames
 
 BAUD = 921600
+PLAY, PAUSE = '\ue768', '\ue769'  # Segoe MDL2 Assets
 logging.basicConfig(filename=str(DATA/'mixer_debug.log'), level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s', encoding='utf-8')
 ctk.set_appearance_mode('dark')
 ctk.set_default_color_theme('blue')
+ACCENT = '#5264ee'
+ICON = BASE / 'baffle.ico'
+TARGETS = {'master': 'System volume', 'foreground': 'Active app'}
+for widget in ('CTkButton', 'CTkSwitch', 'CTkSegmentedButton'):
+    theme = ctk.ThemeManager.theme[widget]
+    if widget == 'CTkSegmentedButton':
+        theme.update(selected_color=ACCENT, selected_hover_color='#6475ff',
+                     fg_color='#202335', unselected_color='#202335', unselected_hover_color='#333850')
+    elif widget == 'CTkButton':
+        theme.update(fg_color=ACCENT, hover_color='#6475ff', corner_radius=9)
+    else:
+        theme.update(progress_color=ACCENT)
+
+
+
+CONNECT_STEP_INTERVAL = .045
+
+
+@dataclass
+class VolumeChange:
+    target: str
+    current: int
+    goal: int
 
 
 def send_media_key(button):
@@ -52,10 +78,11 @@ def send_media_key(button):
 class MixerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title('AudioMeter · Desktop')
+        self.title('Baffle')
+        self.iconbitmap(str(ICON))
         self.geometry('980x700')
         self.minsize(840, 660)
-        self.configure(fg_color='#101217')
+        self.configure(fg_color='#10121d')
         self.assignments = loadConfig()
         self.faders_enabled = self.assignments.pop('faders_enabled')
         self.minimize_to_tray = self.assignments.pop('minimize_to_tray')
@@ -92,41 +119,56 @@ class MixerApp(ctk.CTk):
         self.moderation_uid = None
         self.moderation_submission = None
         self.build_ui()
+        self.renew_timer = None
         self.refresh_ports()
         self.refresh_apps()
-        self.after(30, self.process_events)
+        try:
+            token = session_store.load()
+        except (OSError, ValueError):
+            self.community_status.configure(text='Could not restore your account. Sign in again.')
+        else:
+            if token:
+                self.renew_session(token)
+        self.after(15, self.process_events)
         self.start_tray()
         self.protocol('WM_DELETE_WINDOW', self.hide_to_tray)
+        self.current_artwork = None
+        self.playing = False
+        self.pending_playback = None
+        self.play_animation = None
+        self.playback_stop = threading.Event()
+        threading.Thread(target=self.watch_playback, name='playback-state', daemon=True).start()
         self.after(500, self.reconnect)
         if cloud_update.available():
             self.after(1200, self.check_updates)
 
     def status(self, msg, good=False):
-        self.state_text.configure(text=msg, text_color='#66dec4' if good else '#9ea9bd')
+        if self.notice_timer:
+            self.after_cancel(self.notice_timer)
+        self.state_text.configure(text=msg[:54], text_color='#aab6ff' if good else '#ffbb93')
+        self.notice_timer = self.after(3500, self.show_connection)
+
+    def show_connection(self):
+        self.notice_timer = None
+        self.state_text.configure(text='●  ' + self.connection_state,
+                                  text_color='#69dfba' if self.connection_state == 'Connected' else '#abb3cc')
 
     def build_ui(self):
         header = ctk.CTkFrame(self, fg_color='transparent')
-        header.pack(fill='x', padx=32, pady=(23, 13))
-        ctk.CTkLabel(header, text='AUDIO', font=('Segoe UI', 29, 'bold'), text_color='#eef4ff').pack(side='left')
-        ctk.CTkLabel(header, text=' / MIXER', font=('Segoe UI', 29), text_color='#8c9ab4').pack(side='left')
-        self.update_btn = ctk.CTkButton(header, text='Check updates', width=130, height=30,
-                                         fg_color='#2b3547', command=self.update_action)
-        self.update_btn.pack(side='right')
-        self.update_label = ctk.CTkLabel(header, text='v' + VERSION, font=('Segoe UI', 11), text_color='#73839c')
-        self.update_label.pack(side='right', padx=12)
+        header.pack(fill='x', padx=32, pady=(24, 8))
+        with Image.open(ICON) as icon:
+            logo = ctk.CTkImage(dark_image=icon.convert('RGBA'), size=(38, 38))
+        ctk.CTkLabel(header, text='  Baffle', image=logo, compound='left',
+                     font=('Segoe UI', 26, 'bold')).pack(side='left')
+        self.connect_btn = ctk.CTkButton(header, text='Connect', width=110, height=36,
+                                         command=self.toggle_connection)
+        self.connect_btn.pack(side='right')
+        self.state_text = ctk.CTkLabel(header, text='Disconnected', text_color='#abb3cc')
+        self.state_text.pack(side='right', padx=18)
+        self.notice_timer = None
+        self.connection_state = 'Disconnected'
 
-        panel = ctk.CTkFrame(self, fg_color='#1a1e27', corner_radius=16)
-        panel.pack(fill='x', padx=30, pady=(0, 13))
-        ctk.CTkLabel(panel, text='DEVICE', font=('Segoe UI', 11, 'bold'), text_color='#94a5c1').pack(side='left', padx=(18, 12), pady=15)
-        self.port_menu = ctk.CTkComboBox(panel, width=145, height=34, values=['No ports'], fg_color='#252b38', border_color='#3a4458')
-        self.port_menu.pack(side='left', padx=5)
-        ctk.CTkButton(panel, text='↻', width=37, height=34, fg_color='#2b3547', command=self.refresh_ports).pack(side='left', padx=5)
-        self.connect_btn = ctk.CTkButton(panel, text='Connect', width=100, height=34, fg_color='#387af0', hover_color='#2464d5', command=self.toggle_connection)
-        self.connect_btn.pack(side='left', padx=(7, 10))
-        self.state_text = ctk.CTkLabel(panel, text='Not connected', font=('Segoe UI', 12), text_color='#9ea9bd')
-        self.state_text.pack(side='left', padx=7)
-
-        self.tabs = ctk.CTkTabview(self, fg_color='#101217', command=self.on_tab_changed)
+        self.tabs = ctk.CTkTabview(self, fg_color='#10121d', anchor='nw', command=self.on_tab_changed)
         self.tabs.pack(fill='both', expand=True, padx=24, pady=(0, 12))
         body = self.tabs.add('Mixer')
         self.build_screen_tabs(self.tabs.add('Screens'))
@@ -134,49 +176,166 @@ class MixerApp(ctk.CTk):
         notes = self.tabs.add('Patch Notes')
         self.notes_status = ctk.CTkLabel(notes, text='', text_color='#8290a8')
         self.notes_status.pack(anchor='w', padx=12)
-        self.notes_history = ctk.CTkScrollableFrame(notes, fg_color='#1a1e27', corner_radius=16)
+        self.notes_history = ctk.CTkScrollableFrame(notes, fg_color='#191c2b', corner_radius=16)
         self.notes_history.pack(fill='both', expand=True, pady=4)
         self.render_patch_notes(PATCH_NOTES)
-        left = ctk.CTkFrame(body, fg_color='#1a1e27', corner_radius=16)
+        left = ctk.CTkFrame(body, fg_color='#191c2b', corner_radius=16)
         left.pack(side='left', fill='both', expand=True, padx=(0, 10))
-        right = ctk.CTkFrame(body, width=335, fg_color='#1a1e27', corner_radius=16)
+        right = ctk.CTkFrame(body, width=335, fg_color='#191c2b', corner_radius=16)
         right.pack(side='right', fill='both')
         right.pack_propagate(False)
-        ctk.CTkLabel(left, text='VOLUME MAPPING', font=('Segoe UI', 17, 'bold'), text_color='#e7ecf8').pack(anchor='w', padx=23, pady=(23, 3))
-        ctk.CTkLabel(left, text='Assign each physical fader to a Windows audio session', font=('Segoe UI', 11), text_color='#8290a8').pack(anchor='w', padx=23, pady=(0, 11))
+        heading = ctk.CTkFrame(left, fg_color='transparent')
+        heading.pack(fill='x', padx=24, pady=(22, 10))
+        ctk.CTkLabel(heading, text='Volume controls', font=('Segoe UI', 20, 'bold')).pack(side='left')
+        ctk.CTkButton(heading, text='Refresh apps', width=104, fg_color='#30354b',
+                      command=self.refresh_apps).pack(side='right')
         self.menus, self.bars, self.pcts = {}, {}, {}
-        for i in range(1,4):
+        self.targets = {label: key for key, label in TARGETS.items()}
+        for i in range(1, 4):
             key = f'pot{i}'
-            item = ctk.CTkFrame(left, fg_color='#242a36', corner_radius=12)
-            item.pack(fill='x', padx=20, pady=7)
-            ctk.CTkLabel(item, text=f'FADER 0{i}', font=('Segoe UI', 12, 'bold'), text_color='#bdc8dc').pack(anchor='w', padx=15, pady=(10,3))
-            menu = ctk.CTkComboBox(item, height=32, values=['master','foreground'],
-                                   fg_color='#303849', border_color='#48556b', command=self.on_mapping_selected)
-            menu.set(self.assignments.get(key, 'master'))
-            menu.pack(fill='x', padx=14, pady=(0,8)); self.menus[key]=menu
-            row=ctk.CTkFrame(item, fg_color='transparent'); row.pack(fill='x', padx=14, pady=(0,11))
-            bar=ctk.CTkProgressBar(row, height=7, progress_color='#62a8ff', fg_color='#384155')
-            bar.set(0); bar.pack(side='left', fill='x', expand=True, pady=8); self.bars[key]=bar
-            pct=ctk.CTkLabel(row, text='--%', width=47, text_color='#adbad0'); pct.pack(side='right', padx=(11,0)); self.pcts[key]=pct
-        actions = ctk.CTkFrame(left, fg_color='transparent'); actions.pack(fill='x', padx=20, pady=(7,5))
-        ctk.CTkButton(actions, text='Save mappings', height=34, command=self.save_settings, fg_color='#387af0').pack(side='left', padx=(0,8))
-        ctk.CTkButton(actions, text='Refresh apps', height=34, command=self.refresh_apps, fg_color='#30394b').pack(side='left')
-        ctk.CTkLabel(left, text='Live faders: GPIO1 / GPIO2 / GPIO4 · buttons: GPIO5 / GPIO6 / GPIO7',
-                     font=('Segoe UI', 11), text_color='#7e8da7', wraplength=420).pack(anchor='w', padx=23, pady=(8,15))
+            item = ctk.CTkFrame(left, fg_color='#23273a', corner_radius=14)
+            item.pack(fill='both', expand=True, padx=20, pady=(8, 16 if i == 3 else 4))
+            inner = ctk.CTkFrame(item, fg_color='transparent')
+            inner.pack(fill='x', expand=True, padx=18)
+            row = ctk.CTkFrame(inner, fg_color='transparent')
+            row.pack(fill='x')
+            ctk.CTkLabel(row, text=f'Knob {i}', font=('Segoe UI', 14, 'bold'),
+                         text_color='#cfd4eb').pack(side='left')
+            pct = ctk.CTkLabel(row, text='—', font=('Segoe UI', 20, 'bold'))
+            pct.pack(side='right')
+            self.pcts[key] = pct
+            menu = ctk.CTkComboBox(inner, height=35, values=list(TARGETS.values()), state='readonly',
+                                   fg_color='#171a29', border_width=0, button_color='#353b55',
+                                   button_hover_color=ACCENT, command=self.on_mapping_selected)
+            target = self.assignments.get(key, 'master')
+            menu.set(self.target_label(target))
+            menu.pack(fill='x', pady=(7, 15))
+            self.menus[key] = menu
+            bar = ctk.CTkProgressBar(inner, height=6, progress_color='#8090ff', fg_color='#3a4058')
+            bar.set(0)
+            bar.pack(fill='x')
+            self.bars[key] = bar
 
-        ctk.CTkLabel(right, text='NOW PLAYING', font=('Segoe UI', 17, 'bold'), text_color='#e7ecf8').pack(pady=(24,4))
-        self.media_source = ctk.CTkLabel(right, text='WINDOWS MEDIA SESSION', font=('Segoe UI', 10, 'bold'), text_color='#6cb7f5')
-        self.media_source.pack(pady=(0,15))
-        self.cover_label = ctk.CTkLabel(right, text='◉', width=245, height=245, font=('Segoe UI', 70), text_color='#466081', fg_color='#111824', corner_radius=14)
-        self.cover_label.pack(pady=(0,13))
-        self.song_label = ctk.CTkLabel(right, text='Nothing playing', font=('Segoe UI', 16, 'bold'), text_color='#f1f4fb', wraplength=265)
-        self.song_label.pack(padx=18, pady=(4,3))
-        self.artist_label = ctk.CTkLabel(right, text='Play something to see its cover', font=('Segoe UI', 12), text_color='#91a1b7', wraplength=260)
+        ctk.CTkLabel(right, text='Now playing', font=('Segoe UI', 20, 'bold')).pack(anchor='w', padx=24, pady=22)
+        self.cover_label = ctk.CTkLabel(right, text='♫', width=230, height=230, font=('Segoe UI', 62),
+                                        text_color='#7887da', fg_color='transparent', corner_radius=0)
+        self.cover_label.pack(pady=(12, 20))
+        self.song_label = ctk.CTkLabel(right, text='Nothing playing', font=('Segoe UI', 17, 'bold'), wraplength=280)
+        self.song_label.pack(padx=18)
+        self.artist_label = ctk.CTkLabel(right, text='', text_color='#adb5d1', wraplength=275)
         self.artist_label.pack(padx=18)
-        ctk.CTkLabel(right, text='Cover art via Windows · no Spotify login', font=('Segoe UI', 10), text_color='#72839b').pack(side='bottom', pady=(9,14))
+        controls = ctk.CTkFrame(right, fg_color='transparent')
+        controls.pack(pady=12)
+        for number, symbol in enumerate(('\ue892', PLAY, '\ue893'), 1):
+            button = ctk.CTkButton(controls, text=symbol, font=('Segoe MDL2 Assets', 16),
+                                   width=52, height=42, fg_color=ACCENT if number == 2 else '#2c3147',
+                                   command=lambda key=number: self.media_key(key))
+            button.pack(side='left', padx=5)
+            if number == 2:
+                self.play_button = button
+
+    def media_key(self, key):
+        if key == 2:
+            desired = not (self.pending_playback if self.pending_playback is not None else self.playing)
+            self.pending_playback = desired
+            self.animate_play_button(desired)
+            if hasattr(self, 'playback_timeout'):
+                self.after_cancel(self.playback_timeout)
+            self.playback_timeout = self.after(1000, self.confirm_playback)
+        send_media_key(key)
+
+    def confirm_playback(self):
+        self.pending_playback = None
+        self.animate_play_button(self.playing)
+
+    def animate_play_button(self, playing):
+        symbol = PAUSE if playing else PLAY
+        if self.play_button.cget('text') == symbol:
+            return
+        if self.play_animation:
+            self.after_cancel(self.play_animation)
+        # Start with the new glyph immediately, then bring it up to full contrast.
+        shades = ('#b0b9ff', '#c4cbff', '#dbdfff', '#eff1ff', '#ffffff')
+        self.play_button.configure(text=symbol)
+
+        def fade(index):
+            self.play_button.configure(text_color=shades[index])
+            self.play_animation = self.after(22, fade, index + 1) if index + 1 < len(shades) else None
+
+        fade(0)
+
+    def watch_playback(self):
+        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
+
+        async def load_artwork(session, key):
+            props = await asyncio.wait_for(session.try_get_media_properties_async(), 2)
+            if not props or not props.title:
+                return None
+            title, artist = str(props.title).strip(), str(props.artist).strip()
+            track = (str(session.source_app_user_model_id), title, artist, str(props.album_title))
+            if track == key:
+                return key
+            raw = await asyncio.wait_for(windows_cover(props), 3)
+            kind = media_kind(track[0], title, artist)
+            image = await asyncio.to_thread(render_media, raw, title, artist, kind, str(BASE/'crop_template.json'))
+            self.current_artwork = (track, image)
+            self.events.put(('media', (title, artist, image)))
+            return track
+
+        def clear_artwork():
+            if self.current_artwork is not None:
+                self.current_artwork = None
+                self.events.put(('idle', None))
+
+        async def watch():
+            manager = None
+            previous = None
+            track = None
+            artwork_task = None
+            source = None
+            next_check = 0
+            while not self.playback_stop.is_set():
+                try:
+                    if manager is None:
+                        manager = await asyncio.wait_for(Manager.request_async(), 5)
+                    active = choose_session(manager)
+                    session = active or manager.get_current_session()
+                    playing = active is not None
+                    if playing != previous:
+                        self.events.put(('playing', playing))
+                        previous = playing
+                    current_source = str(session.source_app_user_model_id) if session else None
+                    if current_source != source:
+                        if artwork_task is not None:
+                            artwork_task.cancel()
+                            artwork_task = None
+                        source = current_source
+                        track = None
+                        next_check = 0
+                    if artwork_task is not None and artwork_task.done():
+                        try:
+                            track = artwork_task.result()
+                            if track is None:
+                                clear_artwork()
+                        except Exception:
+                            logging.exception('Could not read track artwork')
+                        artwork_task = None
+                        next_check = time.monotonic() + .4
+                    if session is None:
+                        clear_artwork()
+                    elif artwork_task is None and time.monotonic() >= next_check:
+                        artwork_task = asyncio.create_task(load_artwork(session, track))
+                except (OSError, RuntimeError, TimeoutError):
+                    manager = None
+                await asyncio.sleep(.06 if manager else 1)
+
+        try:
+            asyncio.run(watch())
+        except Exception:
+            logging.exception('Could not monitor playback')
 
     def build_screen_tabs(self, tab):
-        self.screen_tabs = ctk.CTkTabview(tab, fg_color='#101217', command=self.on_screen_tab_changed)
+        self.screen_tabs = ctk.CTkTabview(tab, fg_color='#10121d', command=self.on_screen_tab_changed)
         self.screen_tabs.pack(fill='both', expand=True)
         self.build_screens(self.screen_tabs.add('My Screens'))
         self.build_community(self.screen_tabs.add('Community'))
@@ -186,6 +345,8 @@ class MixerApp(ctk.CTk):
         toolbar.pack(fill='x', padx=10, pady=(8, 4))
         self.community_account = ctk.CTkButton(toolbar, text='Sign in', width=90, command=self.community_account_action)
         self.community_account.pack(side='right', padx=(8, 0))
+        self.account_email = ctk.CTkLabel(toolbar, text='', text_color='#afb7d2')
+        self.account_email.pack(side='right', padx=10)
         self.community_publish = ctk.CTkButton(toolbar, text='Publish selected', width=124,
                                               state='disabled', command=self.publish_screen)
         self.community_publish.pack(side='right')
@@ -193,7 +354,7 @@ class MixerApp(ctk.CTk):
         self.community_status = ctk.CTkLabel(tab, text='Sign in to publish. Downloads are open to everyone.',
                                             text_color='#adbad0', justify='left', wraplength=700)
         self.community_status.pack(anchor='w', padx=10)
-        self.community_grid = ctk.CTkScrollableFrame(tab, fg_color='#1a1e27', corner_radius=16)
+        self.community_grid = ctk.CTkScrollableFrame(tab, fg_color='#191c2b', corner_radius=16)
         self.community_grid.pack(fill='both', expand=True, padx=6, pady=4)
         self.community_grid.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform='community')
         self.community_more = ctk.CTkButton(tab, text='Load more', command=lambda: self.load_community(more=True))
@@ -280,13 +441,71 @@ class MixerApp(ctk.CTk):
 
         self.community_work(lambda: self.community.download(screen), done, failed)
 
-    def community_account_action(self):
-        if self.community_session is not None:
-            self.community_session = None
+    def set_session(self, session):
+        if self.renew_timer:
+            self.after_cancel(self.renew_timer)
+            self.renew_timer = None
+        self.community_session = session
+        if not session or not session.moderator:
             self.remove_moderation()
-            self.community_account.configure(text='Sign in')
-            self.community_publish.configure(state='disabled')
-            self.community_status.configure(text='Signed out. Downloads are still available.')
+        elif self.moderation_tab is None:
+            self.build_moderation(self.screen_tabs.add('Moderation'))
+        self.community_account.configure(text='Sign out' if session else 'Sign in', state='normal')
+        self.community_publish.configure(state='normal' if session else 'disabled')
+        self.account_email.configure(text=session.email if session else '')
+        if session:
+            delay = max(30, session.expires_at - time.monotonic() - 300)
+            self.renew_timer = self.after(int(delay * 1000), self.renew_session, session.refresh_token)
+            try:
+                session_store.save(session.refresh_token)
+            except OSError:
+                self.community_status.configure(text='Could not save your sign-in on this PC.')
+
+    def renew_session(self, token):
+        self.renew_timer = None
+        previous = self.community_session
+        if not previous:
+            self.community_account.configure(text='Signing in…', state='disabled')
+
+        def work():
+            try:
+                return self.community.renew(token)
+            except SessionExpired:
+                return None
+
+        def done(session):
+            if previous is not self.community_session:
+                return
+            if self.community_status.cget('text').startswith(('Account offline', 'Waiting for your account')):
+                self.community_status.configure(text='')
+            self.set_session(session)
+            if session is None:
+                try:
+                    session_store.clear()
+                except OSError:
+                    logging.warning('Could not remove expired session')
+                self.community_status.configure(text='Please sign in again.')
+
+        def retry(_message):
+            if previous is not self.community_session:
+                return
+            if not previous or previous.expires_at <= time.monotonic():
+                self.community_publish.configure(state='disabled')
+                self.community_account.configure(text='Sign out', state='normal')
+                self.community_status.configure(text='Account offline. Retrying automatically…')
+            self.renew_timer = self.after(60000, self.renew_session, token)
+
+        self.community_work(work, done, retry)
+
+    def community_account_action(self):
+        if self.community_session is not None or self.renew_timer:
+            try:
+                session_store.clear()
+            except OSError:
+                self.community_status.configure(text='Could not remove saved sign-in. Try again.')
+                return
+            self.set_session(None)
+            self.community_status.configure(text='Signed out.')
             return
         dialog = ctk.CTkToplevel(self)
         dialog.title('Baffle account')
@@ -328,12 +547,8 @@ class MixerApp(ctk.CTk):
                 if session:
                     if not dialog.winfo_exists():
                         return
-                    self.community_session = session
-                    if session.moderator:
-                        self.build_moderation(self.screen_tabs.add('Moderation'))
-                    self.community_account.configure(text='Sign out')
-                    self.community_publish.configure(state='normal')
-                    self.community_status.configure(text=f'Signed in as {session.email}.')
+                    self.community_status.configure(text='')
+                    self.set_session(session)
                     dialog.destroy()
                 else:
                     notice('Check your inbox for the verification link.' if action == 'Create account'
@@ -346,14 +561,14 @@ class MixerApp(ctk.CTk):
                                    command=lambda name=action: submit(name))
             button.pack(side='left', padx=3)
             buttons.append(button)
+        dialog.bind('<Return>', lambda _: submit('Sign in') if buttons[0].cget('state') == 'normal' else None)
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
         email.focus_set()
 
     def publish_screen(self):
         choice, session = self.screen_choice, self.community_session
         if session is None or session.expires_at <= time.monotonic():
-            if session:
-                self.community_account_action()
-            self.community_account_action()
+            self.community_status.configure(text='Waiting for your account to reconnect…')
             return
         if choice is None:
             self.community_status.configure(text='Choose a screen in My Screens first.')
@@ -381,9 +596,9 @@ class MixerApp(ctk.CTk):
         self.moderation_status.pack(side='left', padx=12)
         body = ctk.CTkFrame(tab, fg_color='transparent')
         body.pack(fill='both', expand=True, padx=10, pady=(0, 6))
-        self.moderation_list = ctk.CTkScrollableFrame(body, fg_color='#1a1e27')
+        self.moderation_list = ctk.CTkScrollableFrame(body, fg_color='#191c2b')
         self.moderation_list.pack(side='left', fill='both', expand=True, padx=(0, 8))
-        details = ctk.CTkFrame(body, fg_color='#1a1e27', width=265)
+        details = ctk.CTkFrame(body, fg_color='#191c2b', width=265)
         details.pack(side='right', fill='both')
         details.pack_propagate(False)
         self.moderation_preview = ctk.CTkButton(details, text='Select a submission', width=190, height=200,
@@ -409,6 +624,7 @@ class MixerApp(ctk.CTk):
         self.moderation_uid = self.moderation_submission = None
 
     def load_moderation(self):
+        tab = self.moderation_tab
         session = self.community_session
         if self.moderation_loading or session is None or not session.moderator:
             return
@@ -416,7 +632,7 @@ class MixerApp(ctk.CTk):
         self.moderation_status.configure(text='Loading pending submissions…')
 
         def done(entries):
-            if self.community_session is not session:
+            if self.moderation_tab is not tab:
                 return
             self.moderation_loading = False
             self.moderation_status.configure(text=f'Pending submissions: {len(entries)}' if entries else 'No pending submissions.')
@@ -427,13 +643,14 @@ class MixerApp(ctk.CTk):
                               command=lambda key=uid: self.review_submission(key)).pack(fill='x', padx=4, pady=4)
 
         def failed(message):
-            if self.community_session is session:
+            if self.moderation_tab is tab:
                 self.moderation_loading = False
                 self.moderation_status.configure(text=message)
 
         self.community_work(lambda: self.community.pending(session), done, failed)
 
     def review_submission(self, uid):
+        tab = self.moderation_tab
         session = self.community_session
         if session is None or not session.moderator:
             return
@@ -449,7 +666,7 @@ class MixerApp(ctk.CTk):
             return item, load_frames(item.data)
 
         def done(result):
-            if self.community_session is not session or self.moderation_uid != uid:
+            if self.moderation_tab is not tab or self.moderation_uid != uid:
                 return
             item, frames = result
             self.moderation_submission = item
@@ -460,13 +677,14 @@ class MixerApp(ctk.CTk):
             self.moderation_approve.configure(state='normal')
 
         def failed(message):
-            if self.community_session is session and self.moderation_uid == uid:
+            if self.moderation_tab is tab and self.moderation_uid == uid:
                 self.moderation_preview.configure(text='Preview unavailable')
                 self.moderation_status.configure(text=message)
 
         self.community_work(work, done, failed)
 
     def decide_submission(self, approve):
+        tab = self.moderation_tab
         session, uid, item = self.community_session, self.moderation_uid, self.moderation_submission
         if session is None or uid is None or (approve and item is None):
             return
@@ -478,7 +696,7 @@ class MixerApp(ctk.CTk):
         self.moderation_status.configure(text='Saving decision…')
 
         def done(_):
-            if self.community_session is not session:
+            if self.moderation_tab is not tab:
                 return
             self.hover_preview.stop()
             self.hover_preview.unbind_preview(self.moderation_preview)
@@ -488,14 +706,14 @@ class MixerApp(ctk.CTk):
             self.load_moderation()
 
         def failed(message):
-            if self.community_session is session:
+            if self.moderation_tab is tab:
                 self.moderation_status.configure(text=message)
                 self.moderation_preview.configure(text='Select a submission to retry.', image=None)
 
         self.community_work(lambda: self.community.moderate(session, uid, item if approve else None), done, failed)
 
     def build_screens(self, tab):
-        panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
+        panel = ctk.CTkFrame(tab, fg_color='#191c2b', corner_radius=16)
         panel.pack(fill='both', expand=True, pady=4)
         toolbar = ctk.CTkFrame(panel, fg_color='transparent')
         toolbar.pack(fill='x', padx=18, pady=(14, 4))
@@ -647,11 +865,23 @@ class MixerApp(ctk.CTk):
                 self.toggle_screen()
             else:
                 send_media_key(action)
-                self.status(f'Button {action} pressed · media shortcut sent', good=True)
 
     def build_settings(self, tab):
-        panel = ctk.CTkFrame(tab, fg_color='#1a1e27', corner_radius=16)
-        panel.pack(fill='x', pady=4)
+        device = ctk.CTkFrame(tab, fg_color='#191c2b', corner_radius=16)
+        device.pack(fill='x', pady=6)
+        ctk.CTkLabel(device, text='Controller port', font=('Segoe UI', 16, 'bold')).pack(side='left', padx=24, pady=22)
+        ctk.CTkButton(device, text='Refresh', width=90, command=self.refresh_ports).pack(side='right', padx=24)
+        self.port_menu = ctk.CTkComboBox(device, values=['No ports'], state='readonly')
+        self.port_menu.pack(side='right')
+        updates = ctk.CTkFrame(tab, fg_color='#191c2b', corner_radius=16)
+        updates.pack(side='bottom', fill='x', pady=6)
+        self.update_label = ctk.CTkLabel(updates, text='v' + VERSION, text_color='#b2bcd9')
+        self.update_label.pack(side='left', padx=24, pady=18)
+        self.update_btn = ctk.CTkButton(updates, text='Check updates', command=self.update_action)
+        self.update_btn.pack(side='right', padx=24)
+        panel = ctk.CTkFrame(tab, fg_color='#191c2b', corner_radius=16)
+        panel.pack(fill='x', pady=6)
+        ctk.CTkLabel(panel, text='Preferences', font=('Segoe UI', 16, 'bold')).pack(anchor='w', padx=24, pady=(20, 0))
         self.startup_switch = ctk.CTkSwitch(panel, text='Start with Windows', command=self.toggle_startup)
         self.startup_switch.pack(anchor='w', padx=24, pady=(22, 8))
         if not desktop_settings.startup_supported():
@@ -679,7 +909,7 @@ class MixerApp(ctk.CTk):
                 self.tray_switch.select()
             else:
                 self.tray_switch.deselect()
-            self.status(f'Could not save settings: {exc}')
+            self.status('Could not save settings')
             return
         self.minimize_to_tray = enabled
 
@@ -700,7 +930,7 @@ class MixerApp(ctk.CTk):
         if self.tabs.get() != 'Patch Notes' or self.notes_loading or self.notes_loaded:
             return
         self.notes_loading = True
-        self.notes_status.configure(text='Loading release notes from GitHub…')
+        self.notes_status.configure(text='Loading…')
 
         def worker():
             try:
@@ -722,7 +952,7 @@ class MixerApp(ctk.CTk):
                 self.startup_switch.select()
             else:
                 self.startup_switch.deselect()
-            self.status('Startup setting: ' + str(exc)[:100])
+            self.status('Could not change startup settings')
 
     def update_action(self):
         if self.update_available:
@@ -764,14 +994,25 @@ class MixerApp(ctk.CTk):
             self.port_menu.set(desktop_settings.preferred_port(devices) or
                                ('Select port' if ports else 'No ports'))
 
+    def target_label(self, target):
+        if target in TARGETS:
+            return TARGETS[target]
+        name = target[:-4] if target.lower().endswith('.exe') else target
+        label = name[:1].upper() + name[1:]
+        if label in self.targets and self.targets[label].lower() != target.lower():
+            label = target
+        self.targets[label] = target
+        return label
+
     def refresh_apps(self):
         try:
-            apps=list(dict.fromkeys(['master','foreground',*get_apps()]))
+            apps = list(dict.fromkeys([*TARGETS.values(), *map(self.target_label, get_apps())]))
             for menu in self.menus.values():
-                cur=menu.get()
-                menu.configure(values=apps if cur in apps else [cur,*apps])
-        except Exception as exc:
-            self.status(f'Audio discovery: {exc}')
+                cur = menu.get()
+                menu.configure(values=apps if cur in apps else [cur, *apps])
+        except Exception:
+            logging.exception('Audio discovery failed')
+            self.status('Could not refresh apps')
 
     def on_fader_toggle(self):
         enabled = bool(self.fader_switch.get())
@@ -782,7 +1023,7 @@ class MixerApp(ctk.CTk):
                 self.fader_switch.select()
             else:
                 self.fader_switch.deselect()
-            self.status(f'Could not save settings: {exc}')
+            self.status('Could not save settings')
             return
         self.settings_epoch += 1
         self.faders_enabled = enabled
@@ -790,19 +1031,20 @@ class MixerApp(ctk.CTk):
             self.status('Physical volume controls enabled', good=True)
         else:
             self.volume_overlay.hide()
-            self.status('Physical faders disabled — audio is protected', good=True)
+            self.status('Volume knobs off', good=True)
 
     def save_settings(self):
-        assignments = {key: menu.get().strip() for key, menu in self.menus.items()}
+        assignments = {key: self.targets[menu.get()] for key, menu in self.menus.items()}
         try:
             saveConfig(assignments, self.faders_enabled, self.minimize_to_tray)
         except OSError as exc:
-            self.status(f'Could not save mappings: {exc}')
+            for key, menu in self.menus.items():
+                menu.set(self.target_label(self.assignments[key]))
+            self.status('Could not save volume controls')
             return
         self.assignments = assignments
         self.settings_epoch += 1
         self.volume_overlay.hide()
-        self.status('Volume mappings saved', good=True)
 
     def toggle_connection(self):
         if self.worker and self.worker.is_alive():
@@ -811,8 +1053,11 @@ class MixerApp(ctk.CTk):
             self.volume_overlay.hide()
             self.connect_btn.configure(state='disabled', text='Closing...')
             return
+        self.refresh_ports()
         port=self.port_menu.get()
-        if not port or port not in [p.device for p in list_ports.comports()]: return self.status('Select a COM port')
+        if not port or port not in [p.device for p in list_ports.comports()]:
+            self.tabs.set('Settings')
+            return self.status('Choose a controller port')
         self.auto_connect = True
         self.connect(port)
 
@@ -844,7 +1089,6 @@ class MixerApp(ctk.CTk):
         self.worker=threading.Thread(target=self.serial_worker, args=(port,), daemon=True)
         self.worker.start()
         self.connect_btn.configure(text='Disconnect')
-        self.status(f'Connecting to {port}...')
         logging.info('Connecting to %s', port)
 
     def serial_worker(self, port):
@@ -852,14 +1096,14 @@ class MixerApp(ctk.CTk):
         # The serial reader never waits on Windows audio APIs or artwork.
         latest_pots = queue.Queue(maxsize=1)
         finished = threading.Event()
-        received_pots = threading.Event()
+        last_pot = None
         usb_animation = False
         compact_animation = False
         animation_cache = False
         pot_filter = PotFilter()  # independent per connection; never filters buttons or cover data
 
         def on_line(line):
-            nonlocal usb_animation, compact_animation, animation_cache
+            nonlocal usb_animation, compact_animation, animation_cache, last_pot
             if line.startswith('POT,'):
                 try:
                     values = [max(0, min(100, int(v))) for v in line.split(',')[1:]]
@@ -868,8 +1112,7 @@ class MixerApp(ctk.CTk):
                 except ValueError:
                     return
                 values = pot_filter.update(values)
-                received_pots.set()
-                self.events.put(('pots', values))
+                last_pot = time.monotonic()
                 try:
                     latest_pots.get_nowait()
                 except queue.Empty:
@@ -881,8 +1124,7 @@ class MixerApp(ctk.CTk):
                     if button in (1, 3):
                         self.events.put(('side_button', (button, time.monotonic())))
                     elif button == 2:
-                        send_media_key(button)
-                        self.events.put(('button', button))
+                        self.events.put(('media_key', button))
                 except Exception:
                     logging.exception('Media key failed')
             elif line in ('CAP,ANMUSB1', 'CAP,ANMUSB2'):
@@ -897,7 +1139,6 @@ class MixerApp(ctk.CTk):
             elif line == 'CAP,ANM1' or line.startswith('WIFI,'):
                 return  # Ignore older firmware's Wi-Fi announcements without logging credentials.
             elif line.startswith('ERR'):
-                self.events.put(('status', (f'ESP32: {line}', False)))
                 logging.error('ESP32: %s', line)
             elif line:
                 logging.info('Serial: %s', line)
@@ -906,64 +1147,93 @@ class MixerApp(ctk.CTk):
             import comtypes
             comtypes.CoInitialize()
             previous_values = None
+            pending = {}
+            volume_epoch = self.settings_epoch
+            next_step = 0.0
             try:
                 while not finished.is_set() and not self.stop_event.is_set():
+                    timeout = max(0, next_step - time.monotonic()) if pending else .05
                     try:
-                        values = latest_pots.get(timeout=0.05)
+                        values = latest_pots.get(timeout=timeout)
                     except queue.Empty:
-                        continue
-                    old_values = previous_values or values
-                    previous_values = values
-                    if not self.faders_enabled:
-                        continue
+                        values = None
+                    first_report = previous_values is None
+                    old_values = previous_values
+                    if values is not None:
+                        previous_values = values
                     epoch = self.settings_epoch
+                    if volume_epoch != epoch or not self.faders_enabled:
+                        pending.clear()
+                    volume_epoch = epoch
+                    if values is None and not pending:
+                        continue
+
                     assignments = dict(self.assignments)
                     foreground = foreground_window() if 'foreground' in assignments.values() else None
                     targets = []
+                    for i in range(len(previous_values)):
+                        mapping = assignments.get(f'pot{i + 1}', 'master')
+                        target = (foreground[1] if foreground else None) if mapping == 'foreground' else mapping
+                        key = (mapping == 'master', target.casefold()) if target else None
+                        targets.append((mapping, target, key))
+
+                    now = time.monotonic()
+                    if values is None and now < next_step:
+                        continue
                     levels = {}
+                    update_volume_levels({key for _, _, key in targets if key is not None}, levels)
+                    changes = {}
+                    if values is not None and self.faders_enabled:
+                        for i, (mapping, target, key) in enumerate(targets):
+                            if key is None:
+                                continue
+                            if first_report:
+                                if mapping != 'foreground' and key in levels:
+                                    current = levels[key][0]
+                                    if current != values[i]:
+                                        pending.setdefault(key, VolumeChange(target, current, values[i]))
+                            elif values[i] != old_values[i]:
+                                pending.pop(key, None)
+                                if mapping == 'foreground':
+                                    if key not in levels:
+                                        continue
+                                    current = levels[key][0]
+                                    goal = max(0, min(100, current + values[i] - old_values[i]))
+                                else:
+                                    goal = values[i]
+                                changes[key] = (target, goal)
+
+                    manual = set(changes)
+                    if pending and now >= next_step:
+                        for key, ramp in pending.items():
+                            step = ramp.current + (1 if ramp.goal > ramp.current else -1)
+                            changes[key] = (ramp.target, step)
+                        next_step = time.monotonic() + CONNECT_STEP_INTERVAL
+
                     show_overlay = False
-                    for i, (old, value) in enumerate(zip(old_values, values), 1):
+                    for key, (target, value) in changes.items():
                         if finished.is_set() or self.stop_event.is_set() or not self.faders_enabled or self.settings_epoch != epoch:
                             break
-                        mapping = assignments.get(f'pot{i}', 'master')
-                        target_key = None
                         try:
-                            target = mapping
-                            if mapping == 'foreground':
-                                target = foreground[1] if foreground else None
-                            # Different knobs can address the same Windows volume.
-                            target_key = (mapping == 'master', target.casefold()) if target else None
-                            if not target or old == value:
-                                continue
-                            if mapping == 'foreground':
-                                show_overlay = True
-                                update_volume_levels({target_key}, levels)
-                                level = levels.get(target_key)
-                                if level is None:
-                                    continue
-                                # An absolute knob position belongs to the previous app.
-                                # Apply only its movement to the current app's volume.
-                                value = max(0, min(100, level[0] + value - old))
-                                if value == level[0]:
-                                    continue
-                            if mapping == 'master':
+                            if key[0]:
                                 setVolume(value)
                             elif not setAppValue(target, value):
-                                continue  # session may open later
-                            levels[target_key] = (value, None)
-                            show_overlay = True
-                        except Exception as exc:
-                            logging.exception('Volume control failed')
-                            self.events.put(('status', (f'Volume control: {exc}', False)))
-                        finally:
-                            targets.append((mapping, target_key))
-                    if show_overlay and len(targets) == len(values):
-                        try:
-                            update_volume_levels({key for _, key in targets if key is not None}, levels)
+                                pending.pop(key, None)
+                                continue
                         except Exception:
-                            logging.exception('Could not read current volumes for the overlay')
-                        channels = [(mapping, *levels.get(key, (None, None))) for mapping, key in targets]
-                        self.events.put(('volume_overlay', (epoch, channels)))
+                            logging.exception('Volume control failed')
+                            self.events.put(('status', ('Could not change volume', False)))
+                            pending.pop(key, None)
+                            continue
+                        levels[key] = (value, levels.get(key, (None, None))[1])
+                        show_overlay |= key in manual
+                        if key in pending:
+                            ramp = pending[key]
+                            ramp.current = value
+                            if value == ramp.goal:
+                                del pending[key]
+                    channels = [(mapping, *levels.get(key, (None, None))) for mapping, _, key in targets]
+                    self.events.put(('volume_levels', (epoch, channels, show_overlay)))
             finally:
                 comtypes.CoUninitialize()
 
@@ -975,20 +1245,23 @@ class MixerApp(ctk.CTk):
                     link.start()
                     volume_thread.start()
                     try:
-                        await asyncio.sleep(2)
+                        deadline = time.monotonic() + 5
+                        while last_pot is None:
+                            link.check()
+                            if time.monotonic() >= deadline:
+                                raise LinkLost('No POT reports from controller')
+                            await asyncio.sleep(.05)
                         link.check()
-                        self.events.put(('status', (f'Connected to {port} · cover streaming', True)))
                         self.events.put(('tray_status', 'Connected'))
-                        logging.info('Serial open: %s at %s', port, BAUD)
-                        device = None
+                        logging.info('Controller confirmed on %s by POT report', port)
                         try:
                             device = next((p for p in list_ports.comports() if p.device == port), None)
-                            if device is not None and received_pots.is_set():
+                            if device is not None:
                                 desktop_settings.remember_device(device)
-                                device = None
                         except Exception:
                             logging.exception('Could not save selected device')
-                        mgr = None
+                        # Allow time for the firmware to announce GIF capabilities.
+                        await asyncio.sleep(2)
                         previous = None
                         sent_screen = None
                         encoded_key = None
@@ -997,12 +1270,8 @@ class MixerApp(ctk.CTk):
                         next_refresh = 0
                         while not self.stop_event.is_set():
                             link.check()
-                            if device is not None and received_pots.is_set():
-                                try:
-                                    desktop_settings.remember_device(device)
-                                except OSError:
-                                    logging.exception('Could not save selected device')
-                                device = None
+                            if time.monotonic() - last_pot > 4:
+                                raise LinkLost('Controller stopped sending POT reports')
                             await asyncio.sleep(.12)
                             try:
                                 requested_screen = self.active_screen
@@ -1026,13 +1295,11 @@ class MixerApp(ctk.CTk):
                                             if not resumed:
                                                 if self.active_screen != screen:
                                                     continue
-                                                self.events.put(('status', (f'Uploading GIF: {screen.stem}', True)))
+                                                self.events.put(('status', ('Sending animation…', True)))
                                                 await asyncio.to_thread(link.send_animation, encoded_animation, compact=compact)
                                             sent_screen, previous = screen, None
                                             logging.info('GIF %s on controller %s: %s',
                                                          'resumed' if resumed else 'uploaded', port, screen.name)
-                                            if self.active_screen == screen:
-                                                self.events.put(('status', (f'Connected to {port} · playing {screen.stem}', True)))
                                             continue
                                         image = await asyncio.to_thread(Image.open, screen)
                                         with image:
@@ -1040,50 +1307,31 @@ class MixerApp(ctk.CTk):
                                         if self.active_screen == screen:
                                             link.send_frame(frame)
                                             sent_screen, previous = screen, None
-                                            self.events.put(('status', (f'Connected to {port} · showing {screen.stem}', True)))
                                     continue
                                 if time.monotonic() < next_refresh:
                                     continue
-                                if mgr is None:
-                                    from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager
-                                    mgr = await asyncio.wait_for(GlobalSystemMediaTransportControlsSessionManager.request_async(), 5)
-                                session = choose_session(mgr)
-                                props = await asyncio.wait_for(session.try_get_media_properties_async(), 2) if session else None
-                                if not props or not props.title:
-                                    if sent_screen is not None:
-                                        if self.active_screen == requested_screen:
-                                            link.send_frame(bytes(240 * 240 * 2))
-                                            sent_screen = None
-                                            self.events.put(('idle', None))
-                                    if previous is not None:
-                                        previous = None
-                                        self.events.put(('idle', None))
+                                artwork = self.current_artwork
+                                if artwork is None:
+                                    if sent_screen is not None and self.active_screen == requested_screen:
+                                        link.send_frame(bytes(240 * 240 * 2))
+                                        sent_screen = None
+                                    previous = None
                                     continue
-                                sid = str(session.source_app_user_model_id)
-                                title = str(props.title).strip()
-                                artist = str(props.artist).strip()
-                                kind = media_kind(sid, title, artist)
-                                key = (sid, title, artist)
-                                if key == previous or time.monotonic() < next_refresh:
+                                key, image = artwork
+                                if key == previous:
                                     continue
-                                raw = await asyncio.wait_for(windows_cover(props), 3)
-                                image = await asyncio.to_thread(render_media, raw, title, artist, kind, str(BASE/'crop_template.json'))
-                                self.events.put(('media', (title, artist, kind, image)))
                                 frame = await asyncio.to_thread(encode_rgb565, image)
-                                # The cover worker is the only writer. The independent
-                                # serial reader handles POT/BTN and forwards OK/ERR.
                                 if self.active_screen != requested_screen:
                                     continue
                                 link.send_frame(frame)
                                 sent_screen = None
-                                logging.info('COV3 frame sent: %s', title)
                                 previous = key
-                                self.events.put(('status', (f'Connected to {port} · cover sent', True)))
+                                logging.info('COV3 frame sent: %s', key[1])
                             except LinkLost:
                                 raise
                             except Exception as exc:
                                 logging.exception('Cover read / COV3 transfer failed')
-                                self.events.put(('status', (f'Cover transfer: {str(exc)[:100]}', False)))
+                                self.events.put(('status', ('Could not update the display', False)))
                                 next_refresh = time.monotonic() + 1.0
                     finally:
                         finished.set()
@@ -1092,7 +1340,7 @@ class MixerApp(ctk.CTk):
         except Exception as exc:
             if not self.stop_event.is_set():
                 logging.exception('Connection worker error')
-                self.events.put(('status', (f'Connection error: {str(exc)[:100]}', False)))
+                self.events.put(('status', ('No response · unplug and reconnect USB', False)))
         finally:
             finished.set()
             if volume_thread.is_alive():
@@ -1109,11 +1357,11 @@ class MixerApp(ctk.CTk):
             elif typ=='patch_notes':
                 self.notes_loading = False
                 if data is None:
-                    self.notes_status.configure(text='GitHub unavailable · showing bundled release notes')
+                    self.notes_status.configure(text='Offline · showing saved notes')
                 else:
                     self.notes_loaded = True
                     self.render_patch_notes(data)
-                    self.notes_status.configure(text='GitHub Releases')
+                    self.notes_status.configure(text='')
             elif typ=='tray_status':
                 if not self.stop_event.is_set():
                     self.serial_online = data == 'Connected'
@@ -1125,25 +1373,31 @@ class MixerApp(ctk.CTk):
             elif typ=='tray_exit':
                 self.close()
                 return
+            elif typ=='media_key':
+                self.media_key(data)
+            elif typ=='playing':
+                self.playing = data
+                if self.pending_playback is None or data == self.pending_playback:
+                    self.confirm_playback()
             elif typ=='media':
-                title,artist,kind,image=data
-                self.song_label.configure(text=title[:70]); self.artist_label.configure(text=artist[:65] or 'Unknown artist')
-                self.media_source.configure(text=kind.upper())
-                from PIL import ImageOps
-                picture=ImageOps.fit(image, (230,230), method=Image.Resampling.LANCZOS)
-                self.cover_image=ctk.CTkImage(light_image=picture,dark_image=picture,size=(230,230))
-                self.cover_label.configure(image=self.cover_image,text='')
-            elif typ=='pots':
-                for i,value in enumerate(data,1):
-                    key=f'pot{i}'
-                    self.bars[key].set(value/100)
-                    self.pcts[key].configure(text=f'{value}%')
-            elif typ=='volume_overlay':
-                epoch, channels = data
+                title, artist, image = data
+                self.song_label.configure(text=title[:70])
+                self.artist_label.configure(text=artist[:65] or 'Unknown artist')
+                picture = ImageOps.fit(image, (460, 460), method=Image.Resampling.LANCZOS).convert('RGBA')
+                mask = Image.new('L', picture.size)
+                ImageDraw.Draw(mask).rounded_rectangle((0, 0, 459, 459), radius=36, fill=255)
+                picture.putalpha(mask)
+                self.cover_image = ctk.CTkImage(dark_image=picture, size=(230, 230))
+                self.cover_label.configure(image=self.cover_image, text='')
+            elif typ=='volume_levels':
+                epoch, channels, show_overlay = data
                 if epoch == self.settings_epoch:
-                    overlay_channels = channels
-            elif typ=='button':
-                self.status(f'Button {data} pressed · media shortcut sent',good=True)
+                    for i, (_, level, _) in enumerate(channels, 1):
+                        key = f'pot{i}'
+                        self.bars[key].set((level or 0) / 100)
+                        self.pcts[key].configure(text='—' if level is None else f'{level}%')
+                    if show_overlay:
+                        overlay_channels = channels
             elif typ=='side_button':
                 if not self.stop_event.is_set():
                     self.run_screen_shortcut(self.screen_shortcut.press(*data))
@@ -1163,16 +1417,18 @@ class MixerApp(ctk.CTk):
                 callback, result = data
                 callback(result)
             elif typ=='idle':
-                self.song_label.configure(text='Nothing playing'); self.artist_label.configure(text='Waiting for media')
+                self.song_label.configure(text='Nothing playing'); self.artist_label.configure(text='')
+                self.cover_label.configure(image=None, text='♫')
             elif typ=='update_check':
                 self.update_busy = False
                 state, value = data
                 self.update_available = state == 'new'
                 self.update_btn.configure(state='normal',
                     text=('Update to ' + value) if self.update_available else 'Check updates',
-                    fg_color='#387af0' if self.update_available else '#2b3547')
+                    fg_color='#5264ee' if self.update_available else '#2b3547')
                 if self.update_available:
                     self.update_label.configure(text='v' + VERSION + ' · update ready')
+                    self.status('Update available in Settings', good=True)
                 elif state == 'latest':
                     self.update_label.configure(text='v' + VERSION + ' · up to date')
                 else:
@@ -1193,6 +1449,9 @@ class MixerApp(ctk.CTk):
                 overlay_channels = None
                 self.screen_shortcut = custom_screens.ScreenShortcut()
                 self.serial_online = False
+                for key, bar in self.bars.items():
+                    bar.set(0)
+                    self.pcts[key].configure(text='—')
                 self.usb_animation_ready = False
                 self.update_screen_status()
                 self.volume_overlay.hide()
@@ -1202,19 +1461,17 @@ class MixerApp(ctk.CTk):
             self.volume_overlay.show(overlay_channels)
         if not self.stop_event.is_set():
             self.run_screen_shortcut(self.screen_shortcut.flush(time.monotonic()))
-        self.after(100,self.process_events)
+        self.after(15, self.process_events)
 
     def start_tray(self):
         if sys.platform != 'win32':
             return
         try:
             import pystray
-            from volume_overlay import ICON_DIR
-
-            with Image.open(ICON_DIR / 'volume-2.png') as picture:
+            with Image.open(ICON) as picture:
                 icon = picture.convert('RGBA')
-            self.tray = pystray.Icon('AudioMeter', icon, 'AudioMeter · Disconnected', menu=pystray.Menu(
-                pystray.MenuItem('Open settings', lambda *_: self.events.put(('tray_open', None)), default=True),
+            self.tray = pystray.Icon('AudioMeter', icon, 'Baffle · Disconnected', menu=pystray.Menu(
+                pystray.MenuItem('Open Baffle', lambda *_: self.events.put(('tray_open', None)), default=True),
                 pystray.MenuItem('Exit', lambda *_: self.events.put(('tray_exit', None))),
             ))
             self.tray_thread = threading.Thread(target=self.tray.run, name='system-tray', daemon=True)
@@ -1224,8 +1481,15 @@ class MixerApp(ctk.CTk):
             self.tray = None
 
     def set_tray_status(self, status):
+        self.connection_state = status
+        if status == 'Connected' and self.notice_timer:
+            self.after_cancel(self.notice_timer)
+            self.notice_timer = None
+        if not self.notice_timer:
+            self.show_connection()
+        self.connect_btn.configure(fg_color='#30354b' if status == 'Connected' else ACCENT)
         if self.tray is not None:
-            self.tray.title = f'AudioMeter · {status}'
+            self.tray.title = f'Baffle · {status}'
 
     def hide_to_tray(self):
         self.hover_preview.stop()
@@ -1235,6 +1499,7 @@ class MixerApp(ctk.CTk):
             self.close()
 
     def close(self):
+        self.playback_stop.set()
         self.stop_event.set()
         self.hover_preview.stop()
         self.volume_overlay.close()

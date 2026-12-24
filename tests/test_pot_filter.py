@@ -8,11 +8,11 @@ from pot_filter import PotFilter
 
 
 class PotFilterTests(unittest.TestCase):
-    def test_jitter_up_to_five_at_rest(self):
+    def test_jitter_up_to_two_at_rest(self):
         f = PotFilter()
         self.assertEqual(f.update([50, 30, 70]), [50, 30, 70])
         for _ in range(20):
-            for delta in (-5, -5, 5, 5, -1, 1, 0):
+            for delta in (-2, -2, 2, 2, -1, 1, 0):
                 self.assertEqual(f.update([50+delta, 30-delta, 70+delta]), [50, 30, 70])
 
     def test_jitter_range_four_does_not_oscillate(self):
@@ -36,7 +36,7 @@ class PotFilterTests(unittest.TestCase):
         f.update([50, 50, 50])
         self.assertEqual(f.update([51, 49, 60]), [50, 50, 50])
         self.assertEqual(f.update([53, 47, 60]), [50, 50, 60])
-        self.assertEqual(f.update([56, 44, 61]), [50, 50, 60])
+        self.assertEqual(f.update([56, 44, 61]), [53, 47, 60])
         self.assertEqual(f.update([57, 43, 58]), [56, 44, 60])
         self.assertEqual(f.update([60, 40, 60]), [56, 44, 60])
         self.assertEqual(f.update([61, 39, 60]), [60, 40, 60])
@@ -59,8 +59,16 @@ class PotFilterTests(unittest.TestCase):
             f.update([40, 50, 50])
             f.update([47, 50, 50])
             self.assertEqual(f.update([47, 50, 50]), [47, 50, 50])
-            f.update([51, 50, 50])
-            self.assertEqual(f.update([51, 50, 50]), [47, 50, 50])
+            f.update([49, 50, 50])
+            self.assertEqual(f.update([49, 50, 50]), [47, 50, 50])
+
+    def test_small_confirmed_start_then_two_point_movement(self):
+        f = PotFilter()
+        f.update([17, 50, 50])
+        self.assertEqual(f.update([20, 50, 50]), [17, 50, 50])
+        self.assertEqual(f.update([20, 50, 50]), [20, 50, 50])
+        self.assertEqual(f.update([22, 50, 50]), [20, 50, 50])
+        self.assertEqual(f.update([22, 50, 50]), [22, 50, 50])
 
     def test_new_connection_starts_fresh(self):
         a = PotFilter()

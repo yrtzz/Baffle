@@ -342,6 +342,7 @@ namespace AudioMeterSetup {
         internal SetupForm(bool updating, string appVersion) {
             this.updating = updating; this.appVersion = appVersion;
             Text = updating ? "AudioMeter Update" : "AudioMeter Setup";
+            Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             ClientSize = new Size(480, 240); StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 22, 30); ForeColor = Color.White;
             FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;

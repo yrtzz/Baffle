@@ -6,6 +6,13 @@ from urllib.request import Request, urlopen
 
 # Bundled history is available before the first request and when offline.
 PATCH_NOTES = (
+    ('1.1.0', (
++        'Redesigned the Baffle desktop app and added the new app, installer, and shortcut icon.',
+        'Baffle remembers your Community sign-in using Windows protection and reconnects automatically after a brief outage.',
+        'The Now playing card keeps showing album art while the controller displays a GIF. Play/Pause follows the player.',
+        'Volume syncs gradually on connection. Turning a knob takes effect as soon as movement is confirmed.',
+        'Connection status now confirms that the controller is sending data.',
+    )),
     ('1.0.7', (
         'Review, approve, and reject submissions from the moderator-only Screens tab.',
         'Hover over a GIF to preview its animation in My Screens and Community.',

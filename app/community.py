@@ -1,7 +1,7 @@
 """Firebase client for the moderated screen library."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 from pathlib import Path
@@ -29,9 +29,16 @@ class CommunityError(RuntimeError):
     pass
 
 
-def request_json(url, *, method='GET', data=None, limit=MAX_ENCODED + 4096):
+class SessionExpired(CommunityError):
+    pass
+
+
+def request_json(url, *, method='GET', data=None, form=False, limit=MAX_ENCODED + 4096):
     headers = {'Accept': 'application/json'}
-    if data is not None:
+    if form:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        data = urlencode(data).encode()
+    elif data is not None:
         headers['Content-Type'] = 'application/json'
         data = json.dumps(data, separators=(',', ':')).encode()
     try:
@@ -51,6 +58,9 @@ def request_json(url, *, method='GET', data=None, limit=MAX_ENCODED + 4096):
             'OPERATION_NOT_ALLOWED': 'Email sign-in is unavailable.',
             'TOO_MANY_ATTEMPTS_TRY_LATER': 'Too many attempts. Try again later.',
         }
+        if code in ('TOKEN_EXPIRED', 'USER_DISABLED', 'USER_NOT_FOUND', 'INVALID_REFRESH_TOKEN',
+                    'INVALID_GRANT', 'INVALID_ID_TOKEN'):
+            raise SessionExpired('Please sign in again.') from None
         if code.startswith('WEAK_PASSWORD'):
             raise CommunityError('Use a password with at least six characters.') from None
         raise CommunityError(messages.get(code, f'Community service request failed ({exc.code}).')) from None
@@ -86,9 +96,10 @@ class Screen:
 class Session:
     user_id: str
     email: str
-    token: str
+    token: str = field(repr=False)
     expires_at: float
     moderator: bool = False
+    refresh_token: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -138,13 +149,24 @@ class CommunityClient:
 
     def sign_in(self, email, password):
         payload = self._auth('signInWithPassword', {'email': email, 'password': password, 'returnSecureToken': True})
-        profile = self._auth('lookup', {'idToken': payload['idToken']})['users'][0]
+        return self._session(payload['idToken'], payload['localId'], payload['expiresIn'],
+                             payload['refreshToken'], verify=True)
+
+    def renew(self, refresh_token):
+        url = 'https://securetoken.googleapis.com/v1/token?' + urlencode({'key': self.key})
+        payload = request_json(url, method='POST', form=True, limit=16000,
+                               data={'grant_type': 'refresh_token', 'refresh_token': refresh_token})
+        return self._session(payload['id_token'], payload['user_id'], payload['expires_in'],
+                             payload.get('refresh_token') or refresh_token)
+
+    def _session(self, token, uid, lifetime, refresh_token, verify=False):
+        profile = self._auth('lookup', {'idToken': token})['users'][0]
         if not profile.get('emailVerified'):
-            self._auth('sendOobCode', {'requestType': 'VERIFY_EMAIL', 'idToken': payload['idToken']})
-            raise CommunityError('Check your inbox to verify your email, then sign in again.')
-        uid, token = payload['localId'], payload['idToken']
+            if verify:
+                self._auth('sendOobCode', {'requestType': 'VERIFY_EMAIL', 'idToken': token})
+            raise SessionExpired('Check your inbox to verify your email, then sign in again.')
         moderator = self._database(f'moderators/{uid}', token=token) is True
-        return Session(uid, profile['email'], token, time.monotonic() + int(payload['expiresIn']), moderator)
+        return Session(uid, profile['email'], token, time.monotonic() + int(lifetime), moderator, refresh_token)
 
     def reset_password(self, email):
         self._auth('sendOobCode', {'requestType': 'PASSWORD_RESET', 'email': email})

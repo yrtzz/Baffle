@@ -12,6 +12,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 import community
 import custom_screens
+import session_store
 
 
 def image_data(fmt='PNG'):
@@ -21,6 +22,36 @@ def image_data(fmt='PNG'):
 
 
 class CommunityTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows DPAPI')
+    def test_saved_sign_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'test.bin'
+            with patch.object(session_store, 'FILE', path):
+                self.assertIsNone(session_store.load())
+                session_store.save('fake-refresh-token')
+                self.assertNotIn(b'fake-refresh-token', path.read_bytes())
+                self.assertEqual(session_store.load(), 'fake-refresh-token')
+                session_store.save('replacement')
+                self.assertEqual(session_store.load(), 'replacement')
+                session_store.clear()
+                self.assertIsNone(session_store.load())
+
+    def test_refresh_rotates_token_and_rechecks_permissions(self):
+        client = community.CommunityClient()
+        profile = {'users': [{'emailVerified': True, 'email': 'a@example.com'}]}
+        reply = {'id_token': 'fresh-id', 'refresh_token': 'rotated', 'user_id': 'uid', 'expires_in': '3600'}
+        with (patch.object(community, 'request_json', return_value=reply) as request,
+              patch.object(client, '_auth', return_value=profile),
+              patch.object(client, '_database', return_value=True) as db):
+            session = client.renew('old')
+            self.assertTrue(request.call_args.kwargs['form'])
+            self.assertEqual(request.call_args.kwargs['data']['refresh_token'], 'old')
+            db.assert_called_once_with('moderators/uid', token='fresh-id')
+            self.assertTrue(session.moderator)
+            self.assertEqual(session.refresh_token, 'rotated')
+            self.assertNotIn('rotated', repr(session))
+            self.assertNotIn('fresh-id', repr(session))
+
     def test_guest_can_browse_and_import_without_a_token(self):
         client = community.CommunityClient()
         entry = {'title': 'Planet', 'format': 'png', 'preview': image_data()}
@@ -54,7 +85,8 @@ class CommunityTests(unittest.TestCase):
     def test_unverified_account_cannot_get_a_publish_session(self):
         client = community.CommunityClient()
         with patch.object(client, '_auth', side_effect=[
-                {'idToken': 'test-ticket'}, {'users': [{'emailVerified': False}]}, None]) as auth:
+                {'idToken': 'test-ticket', 'localId': 'uid', 'expiresIn': '3600', 'refreshToken': 'refresh'},
+                {'users': [{'emailVerified': False}]}, None]) as auth:
             with self.assertRaisesRegex(community.CommunityError, 'verify your email'):
                 client.sign_in('a@example.com', 'password')
             self.assertEqual(auth.call_args.args[0], 'sendOobCode')
