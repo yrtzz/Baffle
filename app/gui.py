@@ -1508,6 +1508,16 @@ class MixerApp(ctk.CTk):
         self.destroy()
 
 if __name__=='__main__':
+    if sys.argv[1:] == ['--self-test']:
+        # Exercise the frozen imports and the packaged assets without opening the COM port.
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            root.iconbitmap(str(ICON))
+        finally:
+            root.destroy()
+        raise SystemExit(0)
+
     import os
     if os.name == 'nt':
         import ctypes

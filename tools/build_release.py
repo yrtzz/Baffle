@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix="audiometer-build-") as tmp:
     bundled_icon = appdist/"_internal"/"baffle.ico"
     if not bundled_icon.is_file() or bundled_icon.read_bytes() != (app/"baffle.ico").read_bytes():
         raise RuntimeError("The packaged application is missing the Baffle icon")
+    subprocess.run([str(appdist/"AudioMeter.exe"), "--self-test"], cwd=appdist,
+                   check=True, timeout=30)
     subprocess.run(["dotnet", "build", str(ROOT/"bootstrap"/"AudioMeterSetup.csproj"),
                     "-c", "Release", "-o", str(stage/"bootstrap")], check=True)
     setup = stage/"bootstrap"/"AudioMeterSetup.exe"
