@@ -12,6 +12,7 @@
 .product-controls{padding:10px 14px 4px}
 .stage-hint{position:absolute;z-index:2;bottom:3.4%;left:50%;transform:translateX(-50%);white-space:nowrap;margin:0;padding:6px 12px;border-radius:99px;background:#16291fdf;color:#f5f7ed;font-size:11px;font-weight:650;pointer-events:none}
 .device-dials,.device-keys{position:absolute;inset:0;pointer-events:none}
+.touch-panel{display:none}
 .device-keys{z-index:2}
 .device-key{position:absolute;pointer-events:auto;appearance:none;background-color:transparent;background-repeat:no-repeat;background-size:200% 100%;background-position:0 0;border:0;padding:0;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .device-key:hover{filter:brightness(1.12)}

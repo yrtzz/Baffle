@@ -20,6 +20,7 @@ function createBaffleScreen(canvas) {
   let elapsed = 0;
   let previous = null;
   let requested = 0;
+  let visible = true;
 
   function disk(radius, fill) {
     ctx.beginPath();
@@ -184,7 +185,7 @@ function createBaffleScreen(canvas) {
   }
 
   function start() {
-    if (playing && !requested && !document.hidden) requested = requestAnimationFrame(tick);
+    if (playing && visible && !requested && !document.hidden) requested = requestAnimationFrame(tick);
   }
 
   function stop() {
@@ -194,6 +195,14 @@ function createBaffleScreen(canvas) {
   }
 
   document.addEventListener("visibilitychange", () => document.hidden ? stop() : start());
+  if ("IntersectionObserver" in window) {
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      if (visible) start();
+      else stop();
+    });
+    observer.observe(canvas);
+  }
   draw();
   start();
   return {

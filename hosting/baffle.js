@@ -11,6 +11,7 @@ const product = document.querySelector("#product");
 const colorName = document.querySelector("#color-name");
 const swatches = document.querySelectorAll(".swatch");
 const dialLayer = document.querySelector(".device-dials");
+const touchRanges = document.querySelectorAll(".touch-levels input");
 const { boxes, frames, size: [width, height], axes, screen, keys } = baffleGeometry;
 
 for (const button of swatches) {
@@ -28,6 +29,8 @@ for (const button of swatches) {
 
 const names = ["Игра", "Discord", "Музыка"];
 boxes.forEach(([left, top, right, bottom], index) => {
+  const range = touchRanges[index];
+  const readout = range.parentElement.querySelector("output");
   const dial = document.createElement("div");
   dial.className = "device-dial";
   dial.tabIndex = 0;
@@ -62,6 +65,9 @@ boxes.forEach(([left, top, right, bottom], index) => {
     dial.style.setProperty("--frame", `${pose * 100 / (frames - 1)}%`);
     const rounded = Math.round(value);
     valueText.textContent = `${rounded}%`;
+    range.value = rounded;
+    range.setAttribute("aria-valuetext", `${rounded}%`);
+    readout.value = `${rounded}%`;
     dial.setAttribute("aria-valuenow", String(rounded));
     dial.setAttribute("aria-valuetext", `${rounded}%`);
   };
@@ -110,6 +116,7 @@ boxes.forEach(([left, top, right, bottom], index) => {
     event.preventDefault();
     update(values[event.key]);
   });
+  range.addEventListener("input", () => update(Number(range.value)));
   update(value);
 });
 const toggle = document.querySelector("#screen-toggle");
@@ -133,6 +140,8 @@ toggle.addEventListener("click", () => changeScreen(1));
 const keyLayer = document.querySelector(".device-keys");
 const actions = ["Предыдущая заставка", "Пауза", "Следующая заставка"];
 keys.boxes.forEach(([left, top, right, bottom], index) => {
+  const touchKey = document.querySelector(`[data-device-key="${index}"]`);
+  const touchIcon = touchKey.querySelector(".key-glyph");
   const key = document.createElement("button");
   key.type = "button";
   key.className = "device-key";
@@ -160,9 +169,11 @@ keys.boxes.forEach(([left, top, right, bottom], index) => {
 
   function syncPlayButton() {
     const label = display.playing ? "Пауза" : "Воспроизвести";
-    icon.classList.toggle("pause", display.playing);
-    icon.classList.toggle("play", !display.playing);
-    key.setAttribute("aria-label", label);
+    for (const glyph of [icon, touchIcon]) {
+      glyph.classList.toggle("pause", display.playing);
+      glyph.classList.toggle("play", !display.playing);
+    }
+    for (const control of [key, touchKey]) control.setAttribute("aria-label", label);
     key.title = label;
   }
 
@@ -175,7 +186,7 @@ keys.boxes.forEach(([left, top, right, bottom], index) => {
   key.addEventListener("keyup", () => setPressed(false));
   key.addEventListener("blur", () => setPressed(false));
   if (index === 1) syncPlayButton();
-  key.addEventListener("click", () => {
+  function activate() {
     if (index === 1) {
       display.toggle();
       syncPlayButton();
@@ -183,5 +194,7 @@ keys.boxes.forEach(([left, top, right, bottom], index) => {
     } else {
       changeScreen(index === 0 ? -1 : 1);
     }
-  });
+  }
+  key.addEventListener("click", activate);
+  touchKey.addEventListener("click", activate);
 });

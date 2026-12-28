@@ -1,0 +1,35 @@
+.nav{height:58px}
+.nav a{min-height:44px;display:inline-flex;align-items:center}
+.nav nav{gap:10px}
+.nav nav a{padding-inline:4px}
+.nav nav a:last-child{display:none}
+.hero{grid-template-columns:minmax(0,1fr);padding-top:20px}
+.hero-copy{display:contents}
+.hero-copy .eyebrow{grid-row:1;margin:0 0 6px;font-size:10px}
+.hero h1{grid-row:2;font-size:clamp(42px,12.1vw,71px);line-height:.99;margin:0 0 13px;letter-spacing:-.062em}
+.hero h1 br,.hero-copy .intro,.hero-actions{display:none}
+.product{grid-row:3;margin:0}
+.stage-hint{font-size:9px;bottom:2.4%;padding:4px 8px;max-width:95%;overflow:hidden;text-overflow:ellipsis}
+.product-controls{padding:8px 0 9px;min-height:58px}
+.product-controls strong{font-size:16px}
+.swatches{gap:6px}
+.swatch{width:44px;height:44px}
+.touch-panel{display:flex;flex-direction:column;gap:8px;background:#dfe8d9;border:1px solid #cbd7c6;border-radius:16px;padding:8px 10px 6px}
+.touch-playback{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.touch-playback button{position:relative;min-height:44px;padding:0;border:0;border-radius:9px;background:#243f31;color:#f8faed;touch-action:manipulation}
+.touch-playback button:active{background:#46634c}
+.touch-playback .key-glyph{width:16px;left:50%;top:50%;transform:translate(-50%,-50%)}
+.touch-levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.touch-levels label{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 4px;font-size:11px;font-weight:620}
+.touch-levels output{color:#44614a;font-size:10px;font-variant-numeric:tabular-nums}
+.touch-levels input{grid-column:1/-1;min-width:0;width:100%;height:32px;margin:0;accent-color:#2b513a;touch-action:pan-y}
+.features{margin-top:26px;padding-top:28px}
+.features h2{margin-bottom:12px}
+.feature-grid{margin-top:0;gap:12px}
+.feature-grid article,.feature-grid article+article{display:grid;grid-template-columns:78px 1fr;grid-template-rows:auto auto;gap:2px 12px;align-items:start}
+.feature-grid .feature-art{grid-row:1/3;height:75px;border-radius:12px;gap:4px;align-self:center}
+.feature-grid h3{margin:6px 0 0;font-size:16px}
+.feature-grid p{font-size:12px}
+.art-keys span{width:22%;border-radius:4px;box-shadow:0 3px 0 #1d272c}
+.art-screen .record{width:46px;height:46px;box-shadow:0 0 0 3px #20343b,3px 5px 12px #17272b50}
+@media(max-width:355px){.hero h1{font-size:36px}.stage-hint{font-size:8px}}

@@ -8,6 +8,7 @@
   <title>Baffle — звук под рукой</title>
   <link rel="stylesheet" href="baffle.css">
   <link rel="stylesheet" href="baffle-device.css">
+  <link rel="stylesheet" href="baffle-mobile.css" media="(max-width: 650px)">
   <script src="assets/baffle-geometry.js" defer></script>
   <script src="baffle-screen.js" defer></script>
   <script src="baffle.js" defer></script>
@@ -26,7 +27,7 @@
     <section class="hero wrap" aria-labelledby="hero-title">
       <div class="hero-copy">
         <p class="eyebrow"><span></span> Настольный аудиоконтроллер</p>
-        <h1 id="hero-title">Звук под<br>рукой<span>.</span></h1>
+        <h1 id="hero-title">Звук под<br> рукой<span>.</span></h1>
         <p class="intro">Три ручки. Твой звук. Твой экран.</p>
         <div class="hero-actions">
           <a class="button primary" href="#download">Скачать для Windows <span aria-hidden="true">↓</span></a>
@@ -60,6 +61,18 @@
             <button type="button" class="swatch white" data-color="white" aria-label="Тёплый белый" title="Тёплый белый" aria-pressed="false"></button>
           </div>
         </figcaption>
+        <div class="touch-panel" aria-label="Сенсорное управление демкой">
+          <div class="touch-playback" role="group" aria-label="Управление заставкой">
+            <button type="button" data-device-key="0" aria-label="Предыдущая заставка"><span class="key-glyph previous" aria-hidden="true"></span></button>
+            <button type="button" data-device-key="1" aria-label="Пауза"><span class="key-glyph pause" aria-hidden="true"></span></button>
+            <button type="button" data-device-key="2" aria-label="Следующая заставка"><span class="key-glyph next" aria-hidden="true"></span></button>
+          </div>
+          <div class="touch-levels">
+            <label><span>Игра</span><output for="touch-game">62%</output><input id="touch-game" type="range" min="0" max="100" value="62"></label>
+            <label><span>Discord</span><output for="touch-chat">44%</output><input id="touch-chat" type="range" min="0" max="100" value="44"></label>
+            <label><span>Музыка</span><output for="touch-music">78%</output><input id="touch-music" type="range" min="0" max="100" value="78"></label>
+          </div>
+        </div>
       </figure>
     </section>
 
