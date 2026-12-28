@@ -1,1 +1,88 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AudioMeter updates</title><body style="font:16px system-ui;background:#101217;color:#edf3fa;max-width:42rem;margin:12vh auto;padding:24px"><h1>AudioMeter</h1><p>Desktop software update channel.</p><p>Use AudioMeter Setup to install or update the application.</p></body></html>
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Baffle — настольный аудиоконтроллер для Windows с тремя ручками, кнопками воспроизведения и круглым дисплеем.">
+  <meta name="theme-color" content="#eeeee6">
+  <title>Baffle — звук под рукой</title>
+  <link rel="stylesheet" href="baffle.css">
+  <link rel="stylesheet" href="baffle-device.css">
+  <script src="assets/baffle-geometry.js" defer></script>
+  <script src="baffle-screen.js" defer></script>
+  <script src="baffle.js" defer></script>
+</head>
+<body>
+  <header class="nav wrap">
+    <a class="brand" href="#top" aria-label="Baffle, в начало"><span class="brand-mark" aria-hidden="true"></span>Baffle</a>
+    <nav aria-label="Навигация">
+      <a href="#product">Демо</a>
+      <a href="#features">Возможности</a>
+    </nav>
+    <a class="nav-download" href="#download">Скачать <span aria-hidden="true">↘</span></a>
+  </header>
+
+  <main id="top">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> Настольный аудиоконтроллер</p>
+        <h1 id="hero-title">Звук под<br>рукой<span>.</span></h1>
+        <p class="intro">Три ручки. Твой звук. Твой экран.</p>
+        <div class="hero-actions">
+          <a class="button primary" href="#download">Скачать для Windows <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+
+      <figure class="product" id="product" data-color="forest">
+        <div class="product-stage">
+          <div class="stage-colors" aria-hidden="true">
+            <span class="finish-layer forest"></span><span class="finish-layer graphite"></span><span class="finish-layer white"></span>
+          </div>
+          <div class="device-images" role="img" aria-label="Тёмно-зелёный Baffle с белыми ручками">
+            <img class="finish-layer forest" src="assets/baffle-forest.webp" alt="" width="900" height="648" fetchpriority="high" draggable="false">
+            <img class="finish-layer graphite" src="assets/baffle-graphite.webp" alt="" width="900" height="648" draggable="false">
+            <img class="finish-layer white" src="assets/baffle-white.webp" alt="" width="900" height="648" draggable="false">
+          </div>
+          <button class="device-screen" id="screen-toggle" type="button" aria-label="Сменить заставку дисплея"><canvas width="360" height="360" aria-hidden="true"></canvas></button>
+          <div class="device-keys" aria-label="Кнопки воспроизведения"></div>
+          <div class="device-dials" aria-label="Виртуальные ручки громкости"></div>
+          <p class="stage-hint">Возьми ручку и веди по дуге · Нажми на кнопку или экран</p>
+          <output id="display-status" class="sr-only" aria-live="polite"></output>
+        </div>
+        <figcaption class="product-controls">
+          <div>
+            <span class="caption">Цвет корпуса</span>
+            <strong id="color-name" aria-live="polite">Тёмно-зелёный</strong>
+          </div>
+          <div class="swatches" role="group" aria-label="Цвет корпуса">
+            <button type="button" class="swatch forest" data-color="forest" aria-label="Тёмно-зелёный с белыми ручками" title="Тёмно-зелёный с белыми ручками" aria-pressed="true"></button>
+            <button type="button" class="swatch graphite" data-color="graphite" aria-label="Графит" title="Графит" aria-pressed="false"></button>
+            <button type="button" class="swatch white" data-color="white" aria-label="Тёплый белый" title="Тёплый белый" aria-pressed="false"></button>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="features section wrap" id="features" aria-labelledby="features-title">
+      <h2 id="features-title">Всё под рукой.</h2>
+      <div class="feature-grid">
+        <article><div class="feature-art art-mix" aria-hidden="true"><i></i><i></i><i></i></div><h3>Три ручки</h3><p>Управляй громкостью системы и приложений.</p></article>
+        <article><div class="feature-art art-keys" aria-hidden="true"><span><i class="key-glyph previous"></i></span><span><i class="key-glyph pause"></i></span><span><i class="key-glyph next"></i></span></div><h3>Музыка в одно нажатие</h3><p>Переключай треки и ставь на паузу.</p></article>
+        <article><div class="feature-art art-screen" aria-hidden="true"><span class="record"></span></div><h3>Экран 1,28″</h3><p>Обложка, свой GIF или заставка из Community.</p></article>
+      </div>
+    </section>
+
+    <section class="download wrap" id="download" aria-labelledby="download-title">
+      <div class="download-card">
+        <div><p class="eyebrow"><span></span> Приложение для Windows</p><h2 id="download-title">Подключи свой Baffle.</h2><p>Настрой ручки, выбери экран и управляй звуком с рабочего стола.</p></div>
+        <a class="button download-button" href="https://github.com/yrtzz/Baffle/releases/latest/download/AudioMeterSetup.exe">Скачать для Windows <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer wrap">
+    <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true"></span>Baffle</a>
+    <a href="https://github.com/yrtzz/Baffle">Проект на GitHub <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>
